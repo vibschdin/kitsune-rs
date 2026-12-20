@@ -1,0 +1,721 @@
+//! Command-line interface (`kitsune`) for online network intrusion detection
+//! and AfterImage feature extraction.
+
+#![forbid(unsafe_code)]
+
+use clap::{Parser, Subcommand};
+use kitsune_rs::{
+    AfterImageMode, CaptureFormat, FeatureExtractor, KitNetPhase, Kitsune, KitsuneConfig,
+    KitsuneError,
+};
+#[cfg(feature = "serde")]
+use kitsune_rs::{KitNET, KitsuneSnapshot};
+use std::fs::File;
+use std::io::{self, BufRead, BufWriter, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "kitsune",
+    version,
+    about = "High-performance online unsupervised network intrusion detection system (AfterImage + KitNET)",
+    long_about = None
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(clap::Args, Debug)]
+struct RunArgs {
+    /// Path to input .pcap, .pcapng, or .tsv file ('-' reads from stdin)
+    input: PathBuf,
+
+    /// Explicit capture format override (pcap, pcapng, tsv); auto-detected if omitted
+    #[arg(long)]
+    format: Option<String>,
+
+    /// AfterImage feature mode: compat (100-dim Kitsune-py), stable (100-dim clamped pcc), or paper115 (115-dim NDSS'18)
+    #[arg(long, default_value = "compat")]
+    mode: String,
+
+    /// Optional CSV output path for per-packet RMSE scores (defaults to summary + alerts)
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+
+    /// Maximum number of packets to process (default: all)
+    #[arg(short, long)]
+    limit: Option<usize>,
+
+    /// Maximum size of any autoencoder in the KitNET ensemble layer (m)
+    #[arg(short = 'm', long, default_value_t = 10)]
+    max_ae: usize,
+
+    /// Feature-mapping grace period (packets used to learn feature clusters)
+    #[arg(long, default_value_t = 5_000)]
+    fm_grace: usize,
+
+    /// Anomaly-detector training grace period (packets used to train autoencoders)
+    #[arg(long, default_value_t = 50_000)]
+    ad_grace: usize,
+
+    /// Optional post-training frozen-weight calibration window for φ and log-normal thresholds
+    #[arg(long, default_value_t = 0)]
+    cal_grace: usize,
+
+    /// Optional contamination-guard RMSE threshold during AD training (NDSS'18 Section VI)
+    #[arg(long)]
+    train_threshold: Option<f64>,
+
+    /// When set with --train-threshold, skipped contaminated packets do not consume --ad-grace
+    #[arg(long)]
+    extend_grace_on_skip: bool,
+
+    /// Stochastic gradient descent learning rate
+    #[arg(long, default_value_t = 0.1)]
+    learning_rate: f64,
+
+    /// Ratio of hidden to visible neurons (typically in (0, 1])
+    #[arg(long, default_value_t = 0.75)]
+    hidden_ratio: f64,
+
+    /// Deterministic PRNG seed for autoencoder weight initialization
+    #[arg(long, default_value_t = 1234)]
+    seed: u32,
+
+    /// Comma-separated custom AfterImage decay factors λ (default: 5,3,1,0.1,0.01)
+    #[arg(long)]
+    lambdas: Option<String>,
+
+    /// Hard global entry cap across all AfterImage sub-tables (recommended anti-DoS bound)
+    #[arg(long)]
+    max_entries: Option<usize>,
+
+    /// Optional AfterImage host table capacity limit (anti-DoS memory bound)
+    #[arg(long)]
+    host_limit: Option<usize>,
+
+    /// Optional AfterImage host-simplex session limit
+    #[arg(long)]
+    session_limit: Option<usize>,
+
+    /// Optional periodic decayed-record cleanup interval in packets
+    #[arg(long)]
+    cleanup_interval: Option<usize>,
+
+    /// Decayed weight cutoff below which old AfterImage records are reclaimed
+    #[arg(long, default_value_t = 1e-3)]
+    cutoff_weight: f64,
+
+    /// Evict expired / lowest-weight AfterImage records when a capacity limit is reached
+    #[arg(long)]
+    evict_on_full: bool,
+
+    /// Optional fixed RMSE threshold (>=) at which individual alerts are printed
+    #[arg(short, long)]
+    threshold: Option<f64>,
+
+    /// Optional paper sensitivity multiplier β (positive, typically >= 1.0): alert when RMSE >= φ * β
+    #[arg(long)]
+    beta: Option<f64>,
+
+    /// Optional log-normal significance level α in (0, 1): alert when p-value <= α
+    #[arg(long)]
+    alpha: Option<f64>,
+
+    /// Alert output format: text (human-readable) or jsonl (structured JSON Lines for SIEM)
+    #[arg(long, default_value = "text")]
+    alert_format: String,
+
+    /// Optional path to a pre-trained KitNET JSON model (skips training and scores immediately)
+    #[cfg(feature = "serde")]
+    #[arg(long)]
+    load_model: Option<PathBuf>,
+
+    /// Optional path to save the trained KitNET model as JSON
+    #[cfg(feature = "serde")]
+    #[arg(long)]
+    save_model: Option<PathBuf>,
+
+    /// Optional path to load a full warm-restart state snapshot (KitNET + NetStat)
+    #[cfg(feature = "serde")]
+    #[arg(long)]
+    load_state: Option<PathBuf>,
+
+    /// Optional path to save a full warm-restart state snapshot (KitNET + NetStat)
+    #[cfg(feature = "serde")]
+    #[arg(long)]
+    save_state: Option<PathBuf>,
+
+    /// Suppress progress messages on stderr
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run Kitsune anomaly detection on a .pcap, .pcapng, .tsv file, or '-' for stdin
+    Run(Box<RunArgs>),
+
+    /// Extract AfterImage network feature vectors to CSV (supports '-' for stdin)
+    Extract {
+        /// Path to input .pcap, .pcapng, or .tsv file ('-' reads from stdin)
+        input: PathBuf,
+
+        /// Explicit capture format override (pcap, pcapng, tsv); auto-detected if omitted
+        #[arg(long)]
+        format: Option<String>,
+
+        /// AfterImage feature mode: compat (100-dim), stable (100-dim), or paper115 (115-dim)
+        #[arg(long, default_value = "compat")]
+        mode: String,
+
+        /// Comma-separated custom AfterImage decay factors λ (default: 5,3,1,0.1,0.01)
+        #[arg(long)]
+        lambdas: Option<String>,
+
+        /// Hard global entry cap across all AfterImage sub-tables
+        #[arg(long)]
+        max_entries: Option<usize>,
+
+        /// Evict expired / lowest-weight AfterImage records when capacity is reached
+        #[arg(long)]
+        evict_on_full: bool,
+
+        /// Output CSV file path (writes to stdout if omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Maximum number of packets to extract (default: all)
+        #[arg(short, long)]
+        limit: Option<usize>,
+
+        /// Omit the header row
+        #[arg(long)]
+        no_header: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertFormat {
+    Text,
+    Jsonl,
+}
+
+impl AlertFormat {
+    fn parse(s: &str) -> kitsune_rs::Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "text" | "plain" => Ok(Self::Text),
+            "jsonl" | "json" => Ok(Self::Jsonl),
+            _ => Err(KitsuneError::InvalidParameter(format!(
+                "Invalid --alert-format '{s}' (expected 'text' or 'jsonl')"
+            ))),
+        }
+    }
+}
+
+fn parse_lambdas_arg(raw: Option<&str>) -> kitsune_rs::Result<Option<Vec<f64>>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: f64 = trimmed.parse().map_err(|e| {
+            KitsuneError::InvalidParameter(format!("Invalid lambda value '{trimmed}': {e}"))
+        })?;
+        out.push(val);
+    }
+    if out.is_empty() {
+        return Err(KitsuneError::InvalidParameter(
+            "--lambdas must contain at least one positive number".into(),
+        ));
+    }
+    Ok(Some(out))
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+struct RunOptions {
+    input_label: String,
+    output: Option<PathBuf>,
+    threshold: Option<f64>,
+    beta: Option<f64>,
+    alpha: Option<f64>,
+    alert_format: AlertFormat,
+    #[cfg(feature = "serde")]
+    save_model: Option<PathBuf>,
+    #[cfg(feature = "serde")]
+    save_state: Option<PathBuf>,
+    quiet: bool,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn run(cli: Cli) -> kitsune_rs::Result<()> {
+    match cli.command {
+        Commands::Run(run_args) => {
+            let RunArgs {
+                input,
+                format,
+                mode,
+                output,
+                limit,
+                max_ae,
+                fm_grace,
+                ad_grace,
+                cal_grace,
+                train_threshold,
+                extend_grace_on_skip,
+                learning_rate,
+                hidden_ratio,
+                seed,
+                lambdas,
+                max_entries,
+                host_limit,
+                session_limit,
+                cleanup_interval,
+                cutoff_weight,
+                evict_on_full,
+                threshold,
+                beta,
+                alpha,
+                alert_format,
+                #[cfg(feature = "serde")]
+                load_model,
+                #[cfg(feature = "serde")]
+                save_model,
+                #[cfg(feature = "serde")]
+                load_state,
+                #[cfg(feature = "serde")]
+                save_state,
+                quiet,
+            } = *run_args;
+            if let Some(th) = threshold {
+                if !th.is_finite() {
+                    return Err(KitsuneError::InvalidParameter(format!(
+                        "--threshold must be a finite number, got {th}"
+                    )));
+                }
+            }
+            if let Some(b) = beta {
+                if !b.is_finite() || b <= 0.0 {
+                    return Err(KitsuneError::InvalidParameter(format!(
+                        "--beta must be a positive finite number, got {b}"
+                    )));
+                }
+            }
+            if let Some(a) = alpha {
+                if !a.is_finite() || a <= 0.0 || a >= 1.0 {
+                    return Err(KitsuneError::InvalidParameter(format!(
+                        "--alpha must be in (0.0, 1.0), got {a}"
+                    )));
+                }
+            }
+            #[cfg(feature = "serde")]
+            if load_model.is_some() && load_state.is_some() {
+                return Err(KitsuneError::InvalidParameter(
+                    "Cannot specify both --load-model and --load-state".into(),
+                ));
+            }
+
+            let parsed_alert_format = AlertFormat::parse(&alert_format)?;
+            let parsed_lambdas = parse_lambdas_arg(lambdas.as_deref())?;
+            let feature_mode = AfterImageMode::parse(&mode)?;
+            let parsed_format = match format.as_deref() {
+                Some(f) => Some(CaptureFormat::parse(f)?),
+                None => None,
+            };
+
+            let config = KitsuneConfig {
+                limit,
+                max_autoencoder_size: max_ae,
+                fm_grace_period: Some(fm_grace),
+                ad_grace_period: ad_grace,
+                cal_grace_period: cal_grace,
+                train_threshold,
+                extend_grace_on_skip,
+                learning_rate,
+                hidden_ratio,
+                lambdas: parsed_lambdas,
+                feature_mode,
+                max_entries,
+                host_limit,
+                host_simplex_limit: session_limit,
+                cleanup_interval,
+                cutoff_weight,
+                evict_on_full,
+                seed,
+                ..Default::default()
+            };
+
+            #[cfg(feature = "serde")]
+            let preloaded_model = match load_model {
+                Some(ref model_path) => {
+                    let json = std::fs::read_to_string(model_path)?;
+                    Some(KitNET::from_json(&json)?)
+                }
+                None => None,
+            };
+
+            #[cfg(feature = "serde")]
+            let preloaded_state = match load_state {
+                Some(ref state_path) => {
+                    let json = std::fs::read_to_string(state_path)?;
+                    Some(KitsuneSnapshot::from_json(&json)?)
+                }
+                None => None,
+            };
+
+            let is_stdin = input.as_os_str() == "-";
+            let opts = RunOptions {
+                input_label: if is_stdin {
+                    "<stdin>".into()
+                } else {
+                    input.display().to_string()
+                },
+                output,
+                threshold,
+                beta,
+                alpha,
+                alert_format: parsed_alert_format,
+                #[cfg(feature = "serde")]
+                save_model,
+                #[cfg(feature = "serde")]
+                save_state,
+                quiet,
+            };
+
+            if is_stdin {
+                let stdin = io::stdin();
+                let lock = stdin.lock();
+                #[cfg(feature = "serde")]
+                let mut kitsune = match (preloaded_state, preloaded_model, parsed_format) {
+                    (Some(snap), _, Some(fmt)) => {
+                        Kitsune::from_reader_with_snapshot(lock, fmt, snap, limit)?
+                    }
+                    (Some(snap), _, None) => {
+                        Kitsune::from_reader_auto_with_snapshot(lock, snap, limit)?
+                    }
+                    (None, Some(model), Some(fmt)) => {
+                        Kitsune::from_reader_with_model(lock, fmt, model, config)?
+                    }
+                    (None, Some(model), None) => {
+                        Kitsune::from_reader_auto_with_model(lock, model, config)?
+                    }
+                    (None, None, Some(fmt)) => Kitsune::from_reader(lock, fmt, config)?,
+                    (None, None, None) => Kitsune::from_reader_auto(lock, config)?,
+                };
+                #[cfg(not(feature = "serde"))]
+                let mut kitsune = match parsed_format {
+                    Some(fmt) => Kitsune::from_reader(lock, fmt, config)?,
+                    None => Kitsune::from_reader_auto(lock, config)?,
+                };
+                execute_pipeline(&mut kitsune, &opts)
+            } else if let Some(fmt) = parsed_format {
+                let file = File::open(&input).map_err(|e| {
+                    KitsuneError::Io(io::Error::new(
+                        e.kind(),
+                        format!("{}: {e}", input.display()),
+                    ))
+                })?;
+                #[cfg(feature = "serde")]
+                let mut kitsune = match (preloaded_state, preloaded_model) {
+                    (Some(snap), _) => Kitsune::from_reader_with_snapshot(file, fmt, snap, limit)?,
+                    (None, Some(model)) => {
+                        Kitsune::from_reader_with_model(file, fmt, model, config)?
+                    }
+                    (None, None) => Kitsune::from_reader(file, fmt, config)?,
+                };
+                #[cfg(not(feature = "serde"))]
+                let mut kitsune = Kitsune::from_reader(file, fmt, config)?;
+                execute_pipeline(&mut kitsune, &opts)
+            } else {
+                #[cfg(feature = "serde")]
+                let mut kitsune = match (preloaded_state, preloaded_model) {
+                    (Some(snap), _) => Kitsune::from_path_with_snapshot(&input, snap, limit)?,
+                    (None, Some(model)) => Kitsune::from_path_with_model(&input, model, config)?,
+                    (None, None) => Kitsune::from_path(&input, config)?,
+                };
+                #[cfg(not(feature = "serde"))]
+                let mut kitsune = Kitsune::from_path(&input, config)?;
+                execute_pipeline(&mut kitsune, &opts)
+            }
+        }
+
+        Commands::Extract {
+            input,
+            format,
+            mode,
+            lambdas,
+            max_entries,
+            evict_on_full,
+            output,
+            limit,
+            no_header,
+        } => {
+            let feature_mode = AfterImageMode::parse(&mode)?;
+            let parsed_lambdas = parse_lambdas_arg(lambdas.as_deref())?;
+            let parsed_format = match format.as_deref() {
+                Some(f) => Some(CaptureFormat::parse(f)?),
+                None => None,
+            };
+            let config = KitsuneConfig {
+                limit,
+                lambdas: parsed_lambdas,
+                feature_mode,
+                max_entries,
+                evict_on_full,
+                ..Default::default()
+            };
+            let nstat = config.build_net_stat()?;
+
+            let is_stdin = input.as_os_str() == "-";
+            if is_stdin {
+                let stdin = io::stdin();
+                let lock = stdin.lock();
+                let mut fe = match parsed_format {
+                    Some(fmt) => {
+                        FeatureExtractor::from_reader_with_net_stat(lock, fmt, limit, nstat)?
+                    }
+                    None => FeatureExtractor::from_reader_auto(lock, limit, nstat)?,
+                };
+                write_extracted_features(&mut fe, output, no_header)
+            } else if let Some(fmt) = parsed_format {
+                let file = File::open(&input).map_err(|e| {
+                    KitsuneError::Io(io::Error::new(
+                        e.kind(),
+                        format!("{}: {e}", input.display()),
+                    ))
+                })?;
+                let mut fe = FeatureExtractor::from_reader_with_net_stat(file, fmt, limit, nstat)?;
+                write_extracted_features(&mut fe, output, no_header)
+            } else {
+                let mut fe = FeatureExtractor::open_with_net_stat(&input, limit, nstat)?;
+                write_extracted_features(&mut fe, output, no_header)
+            }
+        }
+    }
+}
+
+fn execute_pipeline<R: BufRead>(
+    kitsune: &mut Kitsune<R>,
+    opts: &RunOptions,
+) -> kitsune_rs::Result<()> {
+    let start = Instant::now();
+    if !opts.quiet {
+        let ad = kitsune.anom_detector();
+        eprintln!(
+            "[kitsune] opened '{}' (format={:?}, mode={:?}, features={}, max_ae={}, fm_grace={}, ad_grace={}, cal_grace={}, phase={:?})",
+            opts.input_label,
+            kitsune.feature_extractor().format(),
+            kitsune.feature_extractor().net_stat().mode(),
+            kitsune.num_features(),
+            ad.max_autoencoder_size(),
+            ad.fm_grace_period(),
+            ad.ad_grace_period(),
+            ad.cal_grace_period(),
+            ad.phase(),
+        );
+    }
+
+    let mut csv_writer: Option<BufWriter<File>> = match opts.output {
+        Some(ref path) => {
+            let mut w = BufWriter::new(File::create(path)?);
+            writeln!(
+                w,
+                "packet_index,timestamp,frame_len,src_ip,src_proto,dst_ip,dst_proto,rmse"
+            )?;
+            Some(w)
+        }
+        None => None,
+    };
+
+    let mut max_rmse = 0.0_f64;
+    let mut sum_exec_rmse = 0.0_f64;
+    let mut exec_count = 0usize;
+    let mut alert_count = 0usize;
+
+    loop {
+        let was_executing = kitsune.anom_detector().phase() == KitNetPhase::Executing;
+        let Some(rmse) = kitsune.proc_next_packet()? else {
+            break;
+        };
+        let idx = kitsune.packets_processed();
+        let meta = kitsune.feature_extractor().last_packet();
+
+        if let Some(w) = csv_writer.as_mut() {
+            writeln!(
+                w,
+                "{idx},{:.9},{},{},{},{},{},{:.10}",
+                meta.timestamp,
+                meta.frame_len,
+                meta.src_ip,
+                meta.src_proto,
+                meta.dst_ip,
+                meta.dst_proto,
+                rmse
+            )?;
+        }
+
+        if was_executing {
+            exec_count += 1;
+            sum_exec_rmse += rmse;
+            if rmse > max_rmse {
+                max_rmse = rmse;
+            }
+
+            let triggered_fixed = opts.threshold.is_some_and(|th| rmse >= th);
+            let triggered_beta = opts
+                .beta
+                .is_some_and(|b| kitsune.anom_detector().is_anomaly_phi(rmse, b));
+            let p_val = opts
+                .alpha
+                .and_then(|_| kitsune.anom_detector().anomaly_p_value(rmse));
+            let triggered_alpha = opts.alpha.is_some_and(|a| p_val.is_some_and(|p| p <= a));
+
+            if triggered_fixed || triggered_beta || triggered_alpha {
+                alert_count += 1;
+                match opts.alert_format {
+                    AlertFormat::Text => {
+                        let p_suffix = match p_val {
+                            Some(p) => format!(" p={p:.3e}"),
+                            None => String::new(),
+                        };
+                        println!(
+                            "[ALERT] pkt=#{idx} ts={:.6} {}:{} -> {}:{} len={} rmse={rmse:.6}{p_suffix}",
+                            meta.timestamp,
+                            meta.src_ip,
+                            meta.src_proto,
+                            meta.dst_ip,
+                            meta.dst_proto,
+                            meta.frame_len
+                        );
+                    }
+                    AlertFormat::Jsonl => {
+                        let p_field = match p_val {
+                            Some(p) if p.is_finite() => format!(",\"p_value\":{p:.6e}"),
+                            _ => String::new(),
+                        };
+                        println!(
+                            "{{\"event\":\"alert\",\"packet_index\":{idx},\"timestamp\":{:.9},\"src_ip\":\"{}\",\"src_proto\":\"{}\",\"dst_ip\":\"{}\",\"dst_proto\":\"{}\",\"frame_len\":{},\"rmse\":{rmse:.10}{p_field}}}",
+                            meta.timestamp,
+                            json_escape(&meta.src_ip),
+                            json_escape(&meta.src_proto),
+                            json_escape(&meta.dst_ip),
+                            json_escape(&meta.dst_proto),
+                            meta.frame_len
+                        );
+                    }
+                }
+                let _ = io::stdout().flush();
+            }
+        }
+
+        if !opts.quiet && idx % 50_000 == 0 {
+            let elapsed = start.elapsed().as_secs_f64();
+            let rate = (idx as f64) / elapsed.max(1e-9);
+            eprintln!("[kitsune] processed {idx} packets ({rate:.0} pkt/s)");
+        }
+    }
+
+    if let Some(mut w) = csv_writer {
+        w.flush()?;
+    }
+
+    #[cfg(feature = "serde")]
+    if let Some(ref model_path) = opts.save_model {
+        let json = kitsune.anom_detector().to_json()?;
+        std::fs::write(model_path, json)?;
+        if !opts.quiet {
+            eprintln!("[kitsune] saved KitNET model to '{}'", model_path.display());
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    if let Some(ref state_path) = opts.save_state {
+        let json = kitsune.snapshot().to_json()?;
+        std::fs::write(state_path, json)?;
+        if !opts.quiet {
+            eprintln!(
+                "[kitsune] saved full Kitsune state snapshot to '{}'",
+                state_path.display()
+            );
+        }
+    }
+
+    let elapsed = start.elapsed().as_secs_f64();
+    let total = kitsune.packets_processed();
+    let rate = (total as f64) / elapsed.max(1e-9);
+    let mean_rmse = if exec_count > 0 {
+        sum_exec_rmse / (exec_count as f64)
+    } else {
+        0.0
+    };
+
+    if !opts.quiet {
+        let phi = kitsune.anom_detector().max_train_rmse();
+        let active_entries = kitsune.feature_extractor().net_stat().total_entries();
+        eprintln!(
+            "[kitsune] complete: {total} packets in {elapsed:.3}s ({rate:.0} pkt/s) | autoencoders={} | executed={exec_count} | phi={phi:.6} | mean_rmse={mean_rmse:.6} | max_rmse={max_rmse:.6} | alerts={alert_count} | fe_entries={active_entries}",
+            kitsune.anom_detector().num_autoencoders()
+        );
+    }
+    Ok(())
+}
+
+fn write_extracted_features<R: BufRead>(
+    fe: &mut FeatureExtractor<R>,
+    output: Option<PathBuf>,
+    no_header: bool,
+) -> kitsune_rs::Result<()> {
+    let stdout = io::stdout();
+    let mut writer: Box<dyn Write> = match output {
+        Some(path) => Box::new(BufWriter::new(File::create(path)?)),
+        None => Box::new(BufWriter::new(stdout.lock())),
+    };
+
+    if !no_header {
+        let headers = fe.feature_headers();
+        writeln!(writer, "{}", headers.join(","))?;
+    }
+
+    let mut buf = vec![0.0; fe.num_features()];
+    while fe.next_vector_into(&mut buf)? {
+        for (i, &val) in buf.iter().enumerate() {
+            if i > 0 {
+                write!(writer, ",")?;
+            }
+            write!(writer, "{val}")?;
+        }
+        writeln!(writer)?;
+    }
+    writer.flush()?;
+    Ok(())
+}

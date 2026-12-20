@@ -1,0 +1,397 @@
+//! Pure-Rust, zero-C-dependency streaming packet parsers (`.pcap`, `.pcapng`, and `.tsv`)
+//! and AfterImage [`FeatureExtractor`] (`FE` in `FeatureExtractor.py`).
+
+pub mod ethernet;
+pub mod pcap;
+pub mod pcapng;
+pub mod tsv;
+
+pub use pcap::PcapReader;
+pub use pcapng::PcapNgReader;
+pub use tsv::TsvReader;
+
+use crate::after_image::NetStat;
+use crate::error::{KitsuneError, Result};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor, Read};
+use std::path::Path;
+
+/// Detected input packet capture format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureFormat {
+    /// Classic libpcap capture (`.pcap`).
+    Pcap,
+    /// PCAP Next Generation capture (`.pcapng`).
+    PcapNg,
+    /// Pre-parsed Wireshark / `tshark` 19-column tab-separated file (`.tsv`).
+    Tsv,
+}
+
+impl CaptureFormat {
+    /// Parses a capture format name (`"pcap"`, `"pcapng"`, or `"tsv"`).
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pcap" => Ok(Self::Pcap),
+            "pcapng" => Ok(Self::PcapNg),
+            "tsv" => Ok(Self::Tsv),
+            _ => Err(KitsuneError::InvalidParameter(format!(
+                "Invalid capture format '{s}' (expected 'pcap', 'pcapng', or 'tsv')"
+            ))),
+        }
+    }
+}
+
+/// Decoded per-packet header metadata consumed by [`NetStat`].
+#[derive(Debug, Clone)]
+pub struct PacketRecord {
+    /// `Some(0)` for IPv4 / ARP / ICMP, `Some(1)` for IPv6, `None` for non-IP L2 traffic.
+    pub ip_type: Option<u8>,
+    /// Source Ethernet MAC address (`xx:xx:xx:xx:xx:xx` or empty on raw L3 links).
+    pub src_mac: String,
+    /// Destination Ethernet MAC address (`xx:xx:xx:xx:xx:xx` or empty on raw L3 links).
+    pub dst_mac: String,
+    /// Source IPv4/IPv6 address (or fallback MAC address for pure L2 frames).
+    pub src_ip: String,
+    /// Source TCP/UDP port number, `"arp"`, `"icmp"`, or empty string.
+    pub src_proto: String,
+    /// Destination IPv4/IPv6 address (or fallback MAC address for pure L2 frames).
+    pub dst_ip: String,
+    /// Destination TCP/UDP port number, `"arp"`, `"icmp"`, or empty string.
+    pub dst_proto: String,
+    /// Original on-wire frame length in bytes.
+    pub frame_len: u32,
+    /// Packet arrival epoch timestamp in seconds.
+    pub timestamp: f64,
+    /// `true` iff the packet's outer transport header is TCP or UDP (false for ARP, ICMP,
+    /// including ICMP/ICMPv6 errors that quote an inner TCP/UDP packet).
+    pub has_socket: bool,
+}
+
+impl Default for PacketRecord {
+    fn default() -> Self {
+        Self::with_capacity()
+    }
+}
+
+impl PacketRecord {
+    /// Creates a `PacketRecord` with pre-allocated field buffers for zero-allocation reuse.
+    pub fn with_capacity() -> Self {
+        Self {
+            ip_type: None,
+            src_mac: String::with_capacity(20),
+            dst_mac: String::with_capacity(20),
+            src_ip: String::with_capacity(48),
+            src_proto: String::with_capacity(12),
+            dst_ip: String::with_capacity(48),
+            dst_proto: String::with_capacity(12),
+            frame_len: 0,
+            timestamp: 0.0,
+            has_socket: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self, frame_len: u32, timestamp: f64) {
+        self.ip_type = None;
+        self.src_mac.clear();
+        self.dst_mac.clear();
+        self.src_ip.clear();
+        self.src_proto.clear();
+        self.dst_ip.clear();
+        self.dst_proto.clear();
+        self.frame_len = frame_len;
+        self.timestamp = timestamp;
+        self.has_socket = false;
+    }
+}
+
+enum SourceKind<R: BufRead> {
+    Pcap(PcapReader<R>),
+    PcapNg(PcapNgReader<R>),
+    Tsv(TsvReader<R>),
+    Closed,
+}
+
+/// Unified streaming packet reader supporting `.pcap`, `.pcapng`, and `.tsv` inputs.
+pub struct PacketSource<R: BufRead> {
+    format: CaptureFormat,
+    inner: SourceKind<R>,
+}
+
+impl PacketSource<BufReader<File>> {
+    /// Opens a `.pcap`, `.pcapng`, or `.tsv` file from disk, auto-detecting the format from magic bytes.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path_ref = path.as_ref();
+        let file = File::open(path_ref).map_err(|e| {
+            KitsuneError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", path_ref.display()),
+            ))
+        })?;
+        let reader = BufReader::with_capacity(256 * 1024, file);
+        Self::from_buf_read_auto(reader, Some(path_ref))
+    }
+}
+
+impl<'a> PacketSource<Cursor<&'a [u8]>> {
+    /// Creates an in-memory `PacketSource` from raw `.pcap`, `.pcapng`, or `.tsv` bytes.
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> {
+        Self::from_buf_read_auto(Cursor::new(bytes), None)
+    }
+}
+
+impl<R: BufRead> PacketSource<R> {
+    /// Wraps any [`BufRead`] stream with explicit [`CaptureFormat`].
+    pub fn with_format(reader: R, format: CaptureFormat) -> Result<Self> {
+        let inner = match format {
+            CaptureFormat::Pcap => SourceKind::Pcap(PcapReader::new(reader)?),
+            CaptureFormat::PcapNg => SourceKind::PcapNg(PcapNgReader::new(reader)?),
+            CaptureFormat::Tsv => SourceKind::Tsv(TsvReader::new(reader)),
+        };
+        Ok(Self { format, inner })
+    }
+
+    /// Auto-detects [`CaptureFormat`] by peeking the first 4 bytes of `reader` (falling back to `path` extension).
+    pub fn from_buf_read_auto(mut reader: R, path: Option<&Path>) -> Result<Self> {
+        let peek = reader.fill_buf()?;
+        if peek.len() >= 4 {
+            let magic = [peek[0], peek[1], peek[2], peek[3]];
+            match magic {
+                [0xd4, 0xc3, 0xb2, 0xa1]
+                | [0xa1, 0xb2, 0xc3, 0xd4]
+                | [0x4d, 0x3c, 0xb2, 0xa1]
+                | [0xa1, 0xb2, 0x3c, 0x4d] => {
+                    reader.consume(4);
+                    return Ok(Self {
+                        format: CaptureFormat::Pcap,
+                        inner: SourceKind::Pcap(PcapReader::with_magic(reader, magic)?),
+                    });
+                }
+                [0x0a, 0x0d, 0x0d, 0x0a] => {
+                    reader.consume(4);
+                    return Ok(Self {
+                        format: CaptureFormat::PcapNg,
+                        inner: SourceKind::PcapNg(PcapNgReader::with_magic(reader, magic)?),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Check if TSV by extension or header prefix
+        let ext = path
+            .and_then(|p| p.extension())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        if matches!(ext.as_deref(), Some("tsv")) || peek.starts_with(b"frame.time_epoch") {
+            return Ok(Self {
+                format: CaptureFormat::Tsv,
+                inner: SourceKind::Tsv(TsvReader::new(reader)),
+            });
+        }
+
+        let name = path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<stream>".into());
+        Err(KitsuneError::Parse(format!(
+            "Unsupported or unrecognized capture format for '{name}' (expected .pcap, .pcapng, or .tsv)"
+        )))
+    }
+
+    /// Detected format of the underlying capture stream.
+    #[inline]
+    pub fn format(&self) -> CaptureFormat {
+        self.format
+    }
+
+    /// Decodes the next packet into `rec`, returning `Ok(false)` at EOF or if closed.
+    #[inline]
+    pub fn next_packet_into(&mut self, rec: &mut PacketRecord) -> Result<bool> {
+        match &mut self.inner {
+            SourceKind::Pcap(r) => r.next_packet_into(rec),
+            SourceKind::PcapNg(r) => r.next_packet_into(rec),
+            SourceKind::Tsv(r) => r.next_packet_into(rec),
+            SourceKind::Closed => Ok(false),
+        }
+    }
+
+    /// Closes the underlying reader, immediately releasing any OS file handles and buffers.
+    ///
+    /// Subsequent reads return `Ok(false)` (EOF).
+    #[inline]
+    pub fn close(&mut self) {
+        self.inner = SourceKind::Closed;
+    }
+
+    /// Returns `true` if [`close`](Self::close) has been called on this packet source.
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        matches!(self.inner, SourceKind::Closed)
+    }
+}
+
+/// Streaming packet feature extractor (`FE` in `FeatureExtractor.py`).
+///
+/// Combines a streaming [`PacketSource`] with an AfterImage [`NetStat`] engine to yield
+/// `100`-dimensional (`Compat` / `CompatStable`) or `115`-dimensional (`Paper115`)
+/// incremental network statistics vectors one packet at a time.
+pub struct FeatureExtractor<R: BufRead = BufReader<File>> {
+    source: PacketSource<R>,
+    limit: Option<usize>,
+    cur_packet_idx: usize,
+    nstat: NetStat,
+    record: PacketRecord,
+}
+
+impl FeatureExtractor<BufReader<File>> {
+    /// Opens a `.pcap`, `.pcapng`, or `.tsv` file with an optional packet `limit`.
+    pub fn open<P: AsRef<Path>>(path: P, limit: Option<usize>) -> Result<Self> {
+        let source = PacketSource::open(path)?;
+        Ok(Self::from_source(
+            source,
+            limit,
+            NetStat::with_feature_extractor_defaults(),
+        ))
+    }
+
+    /// Opens a capture file with a custom [`NetStat`] configuration (custom `lambdas` and table limits).
+    pub fn open_with_net_stat<P: AsRef<Path>>(
+        path: P,
+        limit: Option<usize>,
+        nstat: NetStat,
+    ) -> Result<Self> {
+        let source = PacketSource::open(path)?;
+        Ok(Self::from_source(source, limit, nstat))
+    }
+}
+
+impl<R: Read> FeatureExtractor<BufReader<R>> {
+    /// Creates a `FeatureExtractor` from an arbitrary [`Read`] stream and [`CaptureFormat`].
+    pub fn from_reader(reader: R, format: CaptureFormat, limit: Option<usize>) -> Result<Self> {
+        Self::from_reader_with_net_stat(
+            reader,
+            format,
+            limit,
+            NetStat::with_feature_extractor_defaults(),
+        )
+    }
+
+    /// Creates a `FeatureExtractor` from an arbitrary [`Read`] stream, [`CaptureFormat`], and custom [`NetStat`].
+    pub fn from_reader_with_net_stat(
+        reader: R,
+        format: CaptureFormat,
+        limit: Option<usize>,
+        nstat: NetStat,
+    ) -> Result<Self> {
+        let buf_reader = BufReader::with_capacity(128 * 1024, reader);
+        let source = PacketSource::with_format(buf_reader, format)?;
+        Ok(Self::from_source(source, limit, nstat))
+    }
+
+    /// Creates a `FeatureExtractor` from an arbitrary [`Read`] stream, auto-detecting format from magic bytes.
+    pub fn from_reader_auto(reader: R, limit: Option<usize>, nstat: NetStat) -> Result<Self> {
+        let buf_reader = BufReader::with_capacity(128 * 1024, reader);
+        let source = PacketSource::from_buf_read_auto(buf_reader, None)?;
+        Ok(Self::from_source(source, limit, nstat))
+    }
+}
+
+impl<R: BufRead> FeatureExtractor<R> {
+    /// Constructs a `FeatureExtractor` from an existing [`PacketSource`] and [`NetStat`].
+    pub fn from_source(source: PacketSource<R>, limit: Option<usize>, nstat: NetStat) -> Self {
+        Self {
+            source,
+            limit,
+            cur_packet_idx: 0,
+            nstat,
+            record: PacketRecord::with_capacity(),
+        }
+    }
+
+    /// Detected capture format (`.pcap`, `.pcapng`, or `.tsv`).
+    #[inline]
+    pub fn format(&self) -> CaptureFormat {
+        self.source.format()
+    }
+
+    /// Number of features produced per packet (`100` in `Compat` / `CompatStable`,
+    /// `115` in `Paper115` for the default 5 decay windows).
+    #[inline]
+    pub fn num_features(&self) -> usize {
+        self.nstat.num_features()
+    }
+
+    /// Ordered feature names matching `netStat.py::getNetStatHeaders()`.
+    #[inline]
+    pub fn feature_headers(&self) -> Vec<String> {
+        self.nstat.get_net_stat_headers()
+    }
+
+    /// Number of packets processed so far.
+    #[inline]
+    pub fn packets_processed(&self) -> usize {
+        self.cur_packet_idx
+    }
+
+    /// Reference to the most recently decoded packet header metadata.
+    #[inline]
+    pub fn last_packet(&self) -> &PacketRecord {
+        &self.record
+    }
+
+    /// Immutable access to the underlying [`NetStat`] engine.
+    #[inline]
+    pub fn net_stat(&self) -> &NetStat {
+        &self.nstat
+    }
+
+    /// Mutable access to the underlying [`NetStat`] engine.
+    #[inline]
+    pub fn net_stat_mut(&mut self) -> &mut NetStat {
+        &mut self.nstat
+    }
+
+    /// Extracts the next packet's feature vector directly into `out` (`out.len() == self.num_features()`).
+    /// Returns `Ok(false)` when EOF or `limit` is reached.
+    pub fn next_vector_into(&mut self, out: &mut [f64]) -> Result<bool> {
+        let expected = self.num_features();
+        if out.len() != expected {
+            return Err(KitsuneError::InvalidParameter(format!(
+                "FeatureExtractor expected output slice of length {expected}, got {}",
+                out.len()
+            )));
+        }
+        if let Some(lim) = self.limit {
+            if self.cur_packet_idx >= lim {
+                return Ok(false);
+            }
+        }
+
+        if !self.source.next_packet_into(&mut self.record)? {
+            return Ok(false);
+        }
+        self.cur_packet_idx += 1;
+
+        self.nstat.update_get_stats_record_into(&self.record, out)?;
+        Ok(true)
+    }
+
+    /// Closes the underlying packet source, immediately releasing any OS file handles.
+    ///
+    /// Already extracted metadata and `NetStat` state remain accessible; subsequent reads yield EOF.
+    #[inline]
+    pub fn close(&mut self) {
+        self.source.close();
+    }
+
+    /// Extracts and returns the next packet's feature vector, or `Ok(None)` at EOF / `limit`.
+    pub fn next_vector(&mut self) -> Result<Option<Vec<f64>>> {
+        let mut buf = vec![0.0; self.num_features()];
+        if self.next_vector_into(&mut buf)? {
+            Ok(Some(buf))
+        } else {
+            Ok(None)
+        }
+    }
+}

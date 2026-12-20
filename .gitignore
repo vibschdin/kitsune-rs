@@ -1,0 +1,36 @@
+# Rust / Cargo
+/target/
+Cargo.lock
+
+# Python / Maturin / pytest
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+*.dylib
+.Python
+build/
+dist/
+wheels/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+uv.lock
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local captures & temp outputs
+*.pcap
+*.pcapng
+*.tsv
+*.csv
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+.zed/
+*.swp

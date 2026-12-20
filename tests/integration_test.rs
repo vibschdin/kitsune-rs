@@ -1,0 +1,1711 @@
+//! End-to-end integration tests for `kitsune-rs` (parsers, AfterImage, KitNET, CLI, and serde).
+
+use kitsune_rs::{
+    AfterImageMode, AutoencoderParams, CaptureFormat, CorClust, DenoisingAutoencoder,
+    FeatureExtractor, IncStatDB, KitNetPhase, Kitsune, KitsuneConfig, LogNormalCalibrator, NetStat,
+    PacketRecord, PacketSource,
+};
+
+#[cfg(feature = "serde")]
+use kitsune_rs::{KitNET, KitsuneSnapshot};
+
+/// Builds a synthetic IPv4 + TCP Ethernet frame.
+fn build_ipv4_tcp_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    sport: u16,
+    dport: u16,
+    payload_len: usize,
+) -> Vec<u8> {
+    let total_ip_len = (20 + 20 + payload_len) as u16;
+    let mut frame = Vec::with_capacity(14 + total_ip_len as usize);
+    // Ethernet header
+    frame.extend_from_slice(&dst_mac);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    // IPv4 header (20 bytes)
+    frame.push(0x45); // v4, IHL=5
+    frame.push(0x00);
+    frame.extend_from_slice(&total_ip_len.to_be_bytes());
+    frame.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]); // id, flags/frag=0
+    frame.push(64); // TTL
+    frame.push(6); // TCP
+    frame.extend_from_slice(&[0x00, 0x00]); // checksum
+    frame.extend_from_slice(&src_ip);
+    frame.extend_from_slice(&dst_ip);
+    // TCP header (20 bytes)
+    frame.extend_from_slice(&sport.to_be_bytes());
+    frame.extend_from_slice(&dport.to_be_bytes());
+    frame.extend_from_slice(&[0u8; 16]);
+    // Payload
+    frame.resize(14 + total_ip_len as usize, 0x42);
+    frame
+}
+
+/// Builds an ARP request Ethernet frame.
+fn build_arp_frame(src_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(42);
+    frame.extend_from_slice(&[0xff; 6]);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&0x0806u16.to_be_bytes());
+    // ARP payload (28 bytes)
+    frame.extend_from_slice(&1u16.to_be_bytes()); // Ethernet
+    frame.extend_from_slice(&0x0800u16.to_be_bytes()); // IPv4
+    frame.push(6);
+    frame.push(4);
+    frame.extend_from_slice(&1u16.to_be_bytes()); // request
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&src_ip);
+    frame.extend_from_slice(&[0u8; 6]);
+    frame.extend_from_slice(&dst_ip);
+    frame
+}
+
+/// Builds an ICMP Destination Unreachable frame quoting an inner IPv4+TCP packet.
+fn build_icmp_unreach_with_inner_tcp(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    outer_src: [u8; 4],
+    outer_dst: [u8; 4],
+    quoted_sport: u16,
+    quoted_dport: u16,
+) -> Vec<u8> {
+    let inner_total: u16 = 28; // 20B IPv4 + 8B TCP
+    let outer_total: u16 = 20 + 8 + inner_total;
+    let mut frame = Vec::with_capacity(14 + outer_total as usize);
+    frame.extend_from_slice(&dst_mac);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    // Outer IPv4
+    frame.push(0x45);
+    frame.push(0x00);
+    frame.extend_from_slice(&outer_total.to_be_bytes());
+    frame.extend_from_slice(&[0, 0, 0, 0]);
+    frame.push(64);
+    frame.push(1); // ICMP
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&outer_src);
+    frame.extend_from_slice(&outer_dst);
+    // ICMP Type 3 Code 0 (8 bytes)
+    frame.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
+    // Inner quoted IPv4 header (20 bytes)
+    frame.push(0x45);
+    frame.push(0x00);
+    frame.extend_from_slice(&inner_total.to_be_bytes());
+    frame.extend_from_slice(&[0, 0, 0, 0]);
+    frame.push(64);
+    frame.push(6); // inner TCP
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&outer_dst);
+    frame.extend_from_slice(&outer_src);
+    // First 8 bytes of inner TCP header
+    frame.extend_from_slice(&quoted_sport.to_be_bytes());
+    frame.extend_from_slice(&quoted_dport.to_be_bytes());
+    frame.extend_from_slice(&[0, 0, 0, 0]);
+    frame
+}
+
+/// Wraps frames into a classic little-endian microsecond `.pcap` byte buffer.
+fn encode_pcap(packets: &[(f64, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&65535u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // LINKTYPE_ETHERNET
+
+    for (ts, data) in packets {
+        let sec = ts.trunc() as u32;
+        let usec = ((ts.fract()) * 1_000_000.0).round() as u32;
+        let len = data.len() as u32;
+        out.extend_from_slice(&sec.to_le_bytes());
+        out.extend_from_slice(&usec.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// Wraps frames into a `.pcapng` byte buffer (SHB + IDB + EPBs).
+fn encode_pcapng(packets: &[(f64, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // SHB (28 bytes)
+    out.extend_from_slice(&0x0a0d_0d0au32.to_le_bytes());
+    out.extend_from_slice(&28u32.to_le_bytes());
+    out.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(-1i64).to_le_bytes());
+    out.extend_from_slice(&28u32.to_le_bytes());
+
+    // IDB (20 bytes)
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // LINKTYPE_ETHERNET
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&65535u32.to_le_bytes());
+    out.extend_from_slice(&20u32.to_le_bytes());
+
+    // EPBs
+    for (ts, data) in packets {
+        let padded_len = (data.len() + 3) & !3;
+        let block_len = (32 + padded_len) as u32;
+        let ts_us = (*ts * 1_000_000.0).round() as u64;
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&block_len.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // interface_id = 0
+        out.extend_from_slice(&((ts_us >> 32) as u32).to_le_bytes());
+        out.extend_from_slice(&(ts_us as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out.resize(out.len() + (padded_len - data.len()), 0);
+        out.extend_from_slice(&block_len.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn test_afterimage_headers_count_and_format() {
+    let ns = NetStat::default();
+    assert_eq!(ns.num_features(), 100);
+    let headers = ns.get_net_stat_headers();
+    assert_eq!(headers.len(), 100);
+    assert_eq!(headers[0], "MI_dir_5_weight");
+    assert_eq!(headers[15], "HH_5_weight_0");
+    assert_eq!(headers[18], "HH_5_radius_0_1");
+    assert_eq!(headers[50], "HH_jit_5_weight");
+    assert_eq!(headers[65], "HpHp_5_weight_0");
+    assert_eq!(headers[99], "HpHp_0.01_pcc_0_1");
+}
+
+#[test]
+fn test_inc_stat_db_capacity_limit() {
+    let mut db = IncStatDB::new(2, None);
+    assert!(db
+        .update_get_1d_stats("hostA", 1.0, 60.0, 1.0, false)
+        .is_ok());
+    assert!(db
+        .update_get_1d_stats("hostB", 1.1, 60.0, 1.0, false)
+        .is_ok());
+    // Updating an existing stream succeeds
+    assert!(db
+        .update_get_1d_stats("hostA", 1.2, 80.0, 1.0, false)
+        .is_ok());
+    // Registering a 3rd distinct stream exceeds limit=2
+    assert!(db
+        .update_get_1d_stats("hostC", 1.3, 60.0, 1.0, false)
+        .is_err());
+}
+
+#[test]
+fn test_pcap_and_pcapng_protocol_decoding_parity() {
+    let mac_a = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let mac_b = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    let ip_a = [192, 168, 1, 10];
+    let ip_b = [192, 168, 1, 20];
+
+    let frames = vec![
+        (
+            1000.0,
+            build_ipv4_tcp_frame(mac_a, mac_b, ip_a, ip_b, 51234, 80, 32),
+        ),
+        (1000.25, build_arp_frame(mac_a, ip_a, ip_b)),
+        (
+            1000.5,
+            build_icmp_unreach_with_inner_tcp(mac_b, mac_a, ip_b, ip_a, 51234, 80),
+        ),
+    ];
+
+    let pcap_bytes = encode_pcap(&frames);
+    let pcapng_bytes = encode_pcapng(&frames);
+
+    let mut src_pcap = PacketSource::from_bytes(&pcap_bytes).unwrap();
+    let mut src_pcapng = PacketSource::from_bytes(&pcapng_bytes).unwrap();
+    assert_eq!(src_pcap.format(), CaptureFormat::Pcap);
+    assert_eq!(src_pcapng.format(), CaptureFormat::PcapNg);
+
+    let mut r1 = PacketRecord::default();
+    let mut r2 = PacketRecord::default();
+
+    // Packet 1: TCP
+    assert!(src_pcap.next_packet_into(&mut r1).unwrap());
+    assert!(src_pcapng.next_packet_into(&mut r2).unwrap());
+    assert_eq!(r1.src_ip, "192.168.1.10");
+    assert_eq!(r1.dst_ip, "192.168.1.20");
+    assert_eq!(r1.src_proto, "51234");
+    assert_eq!(r1.dst_proto, "80");
+    assert_eq!(r1.src_ip, r2.src_ip);
+    assert_eq!(r1.src_proto, r2.src_proto);
+
+    // Packet 2: ARP
+    assert!(src_pcap.next_packet_into(&mut r1).unwrap());
+    assert!(src_pcapng.next_packet_into(&mut r2).unwrap());
+    assert_eq!(r1.src_proto, "arp");
+    assert_eq!(r1.src_ip, "192.168.1.10");
+    assert_eq!(r1.dst_ip, "192.168.1.20");
+    assert_eq!(r2.src_proto, "arp");
+
+    // Packet 3: ICMP Destination Unreachable quoting TCP 51234 -> 80
+    assert!(src_pcap.next_packet_into(&mut r1).unwrap());
+    assert!(src_pcapng.next_packet_into(&mut r2).unwrap());
+    assert_eq!(r1.src_ip, "192.168.1.20");
+    assert_eq!(r1.dst_ip, "192.168.1.10");
+    assert_eq!(r1.src_proto, "51234");
+    assert_eq!(r1.dst_proto, "80");
+    assert_eq!(r2.src_proto, "51234");
+
+    assert!(!src_pcap.next_packet_into(&mut r1).unwrap());
+    assert!(!src_pcapng.next_packet_into(&mut r2).unwrap());
+}
+
+#[test]
+fn test_tsv_streaming_feature_extractor() {
+    let tsv = "\
+frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst
+1540446382.0\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\t\t\t\t\t\t\t\t\t\t
+1540446382.1\t74\taa:bb:cc:dd:ee:ff\t00:11:22:33:44:55\t10.0.0.2\t10.0.0.1\t\t\t\t\t8\t0\t\t\t\t\t\t\t
+";
+    let mut fe = FeatureExtractor::from_reader(tsv.as_bytes(), CaptureFormat::Tsv, None).unwrap();
+    let v1 = fe.next_vector().unwrap().unwrap();
+    assert_eq!(v1.len(), 100);
+    assert!(v1.iter().all(|v| v.is_finite()));
+    let v2 = fe.next_vector().unwrap().unwrap();
+    assert_eq!(v2.len(), 100);
+    assert!(v2.iter().all(|v| v.is_finite()));
+    assert!(fe.next_vector().unwrap().is_none());
+}
+
+#[test]
+fn test_end_to_end_kitsune_detects_traffic_flood_anomaly() {
+    let mac_client = [0x00, 0x10, 0x20, 0x30, 0x40, 0x50];
+    let mac_server = [0x00, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0];
+    let ip_client = [10, 0, 0, 2];
+    let ip_server = [10, 0, 0, 1];
+
+    let mut packets = Vec::with_capacity(420);
+    let mut t = 1_700_000_000.0;
+
+    // 320 benign periodic packets (10 pkt/s, small 64B payload)
+    for i in 0..320 {
+        t += 0.1;
+        let frame = if i % 2 == 0 {
+            build_ipv4_tcp_frame(mac_client, mac_server, ip_client, ip_server, 50000, 443, 24)
+        } else {
+            build_ipv4_tcp_frame(mac_server, mac_client, ip_server, ip_client, 443, 50000, 40)
+        };
+        packets.push((t, frame));
+    }
+
+    // 60 more benign packets during early execution phase
+    for i in 0..60 {
+        t += 0.1;
+        let frame = if i % 2 == 0 {
+            build_ipv4_tcp_frame(mac_client, mac_server, ip_client, ip_server, 50000, 443, 24)
+        } else {
+            build_ipv4_tcp_frame(mac_server, mac_client, ip_server, ip_client, 443, 50000, 40)
+        };
+        packets.push((t, frame));
+    }
+
+    // 40 sudden high-rate jumbo-packet SYN flood burst packets (10,000 pkt/s, 1400B payload)
+    for k in 0..40 {
+        t += 0.0001;
+        let frame = build_ipv4_tcp_frame(
+            mac_client,
+            mac_server,
+            ip_client,
+            ip_server,
+            30000 + k as u16,
+            8080,
+            1400,
+        );
+        packets.push((t, frame));
+    }
+
+    let pcap = encode_pcap(&packets);
+    let config = KitsuneConfig {
+        max_autoencoder_size: 10,
+        fm_grace_period: Some(80),
+        ad_grace_period: 220,
+        learning_rate: 0.1,
+        hidden_ratio: 0.75,
+        ..Default::default()
+    };
+
+    let mut kitsune = Kitsune::from_bytes(&pcap, config).unwrap();
+    let scores = kitsune.process_all().unwrap();
+    assert_eq!(scores.len(), 420);
+    assert_eq!(kitsune.anom_detector().phase(), KitNetPhase::Executing);
+
+    // Grace period packets [0..=300] must emit 0.0
+    assert!(scores[..=300].iter().all(|&s| s == 0.0));
+
+    let benign_exec = &scores[301..380];
+    let attack_exec = &scores[385..420];
+
+    let benign_mean = benign_exec.iter().sum::<f64>() / (benign_exec.len() as f64);
+    let attack_max = attack_exec.iter().copied().fold(0.0_f64, f64::max);
+
+    assert!(
+        benign_mean > 0.0 && benign_mean < 0.5,
+        "benign_mean={benign_mean}"
+    );
+    assert!(
+        attack_max > benign_mean * 5.0,
+        "expected attack RMSE ({attack_max}) >> benign mean RMSE ({benign_mean})"
+    );
+}
+
+#[test]
+fn test_cor_clust_and_da_standalone() {
+    let mut cc = CorClust::new(6);
+    for k in 1..=50 {
+        let f = k as f64;
+        cc.update(&[f, f * 2.0, f * 3.0, -f, -f * 0.5, (k % 5) as f64])
+            .unwrap();
+    }
+    let clusters = cc.cluster(3);
+    let mut flat: Vec<usize> = clusters.iter().flatten().copied().collect();
+    flat.sort_unstable();
+    assert_eq!(flat, vec![0, 1, 2, 3, 4, 5]);
+    assert!(clusters.iter().all(|c| !c.is_empty() && c.len() <= 3));
+
+    let mut da = DenoisingAutoencoder::new(AutoencoderParams {
+        n_visible: 4,
+        grace_period: 10,
+        hidden_ratio: Some(0.75),
+        lr: 0.1,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(da.n_hidden(), 3);
+    for i in 0..20 {
+        let r = da.train(&[1.0, 2.0, 3.0, 4.0 + (i as f64) * 0.01]).unwrap();
+        assert!(r.is_finite() && r >= 0.0);
+    }
+    let normal_score = da.execute(&[1.0, 2.0, 3.0, 4.1]).unwrap();
+    let anom_score = da.execute(&[100.0, -50.0, 300.0, 999.0]).unwrap();
+    assert!(anom_score > normal_score * 10.0);
+}
+
+#[test]
+fn test_cor_clust_nonzero_constant_features_exact_zero_residual() {
+    // Regression test: `N * (1.0 / N) != 1.0` for IEEE-754 floats such as N = 49.
+    // Dividing by `N` directly (matching NumPy `c / N`) guarantees zero residuals
+    // for non-zero constant features and preserves correlation distance 1.0.
+    let mut cc = CorClust::new(4);
+    for k in 1..=60 {
+        let f = k as f64;
+        cc.update(&[1.0, 1.0, f, -f]).unwrap();
+    }
+    let d = cc.corr_dist();
+    // Constant feature 0 vs constant feature 1 must have distance 1.0 (not 0.0)
+    assert_eq!(d[1], 1.0);
+    assert_eq!(d[4], 1.0);
+    // Perfectly correlated/anti-correlated features remain unaffected
+    assert!(d[2 * 4 + 3] > 1.99);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn test_kitnet_json_roundtrip() {
+    let mut kn = KitNET::new(8, 4, Some(20), 40, 0.1, 0.75, None).unwrap();
+    for i in 0..70 {
+        let v = (i as f64) * 0.1;
+        let x = [v, v * 2.0, 1.0, 0.5, v.sin(), v.cos(), 3.0, 4.0];
+        let _ = kn.process(&x).unwrap();
+    }
+    let probe = [1.2, 2.4, 1.0, 0.5, 1.2_f64.sin(), 1.2_f64.cos(), 3.0, 4.0];
+    let s1 = kn.score(&probe).unwrap();
+
+    let json = kn.to_json().unwrap();
+    let kn2 = KitNET::from_json(&json).unwrap();
+    let s2 = kn2.score(&probe).unwrap();
+    assert!((s1 - s2).abs() < 1e-15);
+}
+
+#[test]
+fn test_parameter_and_slice_validation() {
+    // Reject non-finite / non-positive hidden_ratio and lr without panicking or OOM
+    for bad_hr in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.5] {
+        assert!(DenoisingAutoencoder::new(AutoencoderParams {
+            n_visible: 4,
+            hidden_ratio: Some(bad_hr),
+            ..Default::default()
+        })
+        .is_err());
+    }
+    for bad_lr in [f64::NAN, f64::INFINITY, 0.0, -0.1] {
+        assert!(DenoisingAutoencoder::new(AutoencoderParams {
+            n_visible: 4,
+            n_hidden: 2,
+            lr: bad_lr,
+            ..Default::default()
+        })
+        .is_err());
+    }
+
+    // Wrong output slice length returns Err instead of panicking
+    let mut ns = NetStat::default();
+    let mut short_buf = [0.0_f64; 10];
+    assert!(ns
+        .update_get_stats_into(
+            Some(0),
+            "00:11:22:33:44:55",
+            "aa:bb:cc:dd:ee:ff",
+            "10.0.0.1",
+            "1234",
+            "10.0.0.2",
+            "80",
+            60.0,
+            1.0,
+            &mut short_buf,
+        )
+        .is_err());
+
+    let tsv = "\
+frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst
+1540446382.0\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\t\t\t\t\t\t\t\t\t\t
+";
+    let mut fe = FeatureExtractor::from_reader(tsv.as_bytes(), CaptureFormat::Tsv, None).unwrap();
+    assert!(fe.next_vector_into(&mut short_buf).is_err());
+    assert_eq!(fe.packets_processed(), 0);
+
+    // Reject non-positive / non-finite decay lambdas
+    for bad_lam in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(NetStat::try_new(Some(vec![1.0, bad_lam]), 255, 1000).is_err());
+        assert!(IncStatDB::try_new(100, Some(bad_lam)).is_err());
+        let mut db = IncStatDB::default();
+        assert!(db
+            .update_get_1d_stats("k", 1.0, 10.0, bad_lam, false)
+            .is_err());
+        assert!(Kitsune::from_bytes(
+            tsv.as_bytes(),
+            KitsuneConfig {
+                lambdas: Some(vec![bad_lam]),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+
+    // Reject n_features that would overflow n*n correlation matrix
+    assert!(kitsune_rs::KitNET::new(usize::MAX, 10, Some(5), 10, 0.1, 0.75, None).is_err());
+}
+
+#[test]
+fn test_pcapng_idb_tsresol_and_tsoffset_and_close() {
+    let frame = build_ipv4_tcp_frame(
+        [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        [10, 0, 0, 1],
+        [10, 0, 0, 2],
+        12345,
+        443,
+        16,
+    );
+
+    let mut out = Vec::new();
+    // SHB (28 bytes)
+    out.extend_from_slice(&0x0a0d_0d0au32.to_le_bytes());
+    out.extend_from_slice(&28u32.to_le_bytes());
+    out.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(-1i64).to_le_bytes());
+    out.extend_from_slice(&28u32.to_le_bytes());
+
+    // IDB with if_tsresol=9 (10^-9 s, padded to 4B) + if_tsoffset=1_700_000_000s (8B) + endofopt (4B)
+    let mut idb_opts = Vec::new();
+    // opt 9 (if_tsresol), len 1, value 9 + 3B padding
+    idb_opts.extend_from_slice(&9u16.to_le_bytes());
+    idb_opts.extend_from_slice(&1u16.to_le_bytes());
+    idb_opts.extend_from_slice(&[9u8, 0, 0, 0]);
+    // opt 14 (if_tsoffset), len 8, value 1_700_000_000i64
+    let ts_offset: i64 = 1_700_000_000;
+    idb_opts.extend_from_slice(&14u16.to_le_bytes());
+    idb_opts.extend_from_slice(&8u16.to_le_bytes());
+    idb_opts.extend_from_slice(&ts_offset.to_le_bytes());
+    // opt 0 (endofopt), len 0
+    idb_opts.extend_from_slice(&0u16.to_le_bytes());
+    idb_opts.extend_from_slice(&0u16.to_le_bytes());
+
+    let idb_len = (20 + idb_opts.len()) as u32;
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&idb_len.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // LINKTYPE_ETHERNET
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&65535u32.to_le_bytes());
+    out.extend_from_slice(&idb_opts);
+    out.extend_from_slice(&idb_len.to_le_bytes());
+
+    // Two EPBs with relative timestamps 0.5s and 1.25s in nanoseconds
+    for rel_ns in [500_000_000u64, 1_250_000_000u64] {
+        let padded_len = (frame.len() + 3) & !3;
+        let block_len = (32 + padded_len) as u32;
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&block_len.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // iface 0
+        out.extend_from_slice(&((rel_ns >> 32) as u32).to_le_bytes());
+        out.extend_from_slice(&(rel_ns as u32).to_le_bytes());
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(&frame);
+        out.resize(out.len() + (padded_len - frame.len()), 0);
+        out.extend_from_slice(&block_len.to_le_bytes());
+    }
+
+    let mut src = PacketSource::from_bytes(&out).unwrap();
+    let mut rec = PacketRecord::with_capacity();
+    assert!(src.next_packet_into(&mut rec).unwrap());
+    assert!((rec.timestamp - 1_700_000_000.5).abs() < 1e-6);
+
+    // Closing the source causes subsequent reads to return EOF immediately
+    src.close();
+    assert!(src.is_closed());
+    assert!(!src.next_packet_into(&mut rec).unwrap());
+
+    // Closing Kitsune stops reading while preserving counters and KitNET state
+    let mut kitsune = Kitsune::from_bytes(&out, KitsuneConfig::default()).unwrap();
+    assert!(kitsune.proc_next_packet().unwrap().is_some());
+    assert_eq!(kitsune.packets_processed(), 1);
+    kitsune.close();
+    assert!(kitsune.proc_next_packet().unwrap().is_none());
+    assert_eq!(kitsune.packets_processed(), 1);
+    assert_eq!(kitsune.anom_detector().n_trained(), 1);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn test_serde_untrained_kitnet_and_netstat_and_validation() {
+    // 1. KitNET serialized right after FM (before any AD training, norm_min=+inf / norm_max=-inf)
+    let mut kn = KitNET::new(6, 3, Some(5), 10, 0.1, 0.75, None).unwrap();
+    for i in 0..6 {
+        let f = i as f64;
+        kn.process(&[f, f * 2.0, 1.0, 2.0, f + 0.5, 3.0]).unwrap();
+    }
+    assert_eq!(kn.phase(), KitNetPhase::AnomalyDetectorTraining);
+    let json = kn.to_json().unwrap();
+    let mut kn_restored = KitNET::from_json(&json).unwrap();
+
+    // Training both copies identically must yield bit-identical scores
+    for i in 6..25 {
+        let f = i as f64;
+        let x = [f, f * 2.0, 1.0, 2.0, f + 0.5, 3.0];
+        let s1 = kn.process(&x).unwrap();
+        let s2 = kn_restored.process(&x).unwrap();
+        assert!((s1 - s2).abs() < 1e-15);
+    }
+
+    // 2. KitNET with custom feature_map before any training
+    let kn_custom = KitNET::new(
+        4,
+        2,
+        Some(0),
+        5,
+        0.1,
+        0.75,
+        Some(vec![vec![0, 1], vec![2, 3]]),
+    )
+    .unwrap();
+    let restored_custom = KitNET::from_json(&kn_custom.to_json().unwrap()).unwrap();
+    assert_eq!(restored_custom.num_autoencoders(), 2);
+
+    // 3. Corrupted JSON with inconsistent feature_map index is rejected on load
+    let bad_json = json.replace("\"n\":6", "\"n\":2");
+    assert!(KitNET::from_json(&bad_json).is_err());
+
+    // 4. NetStat / IncStatDB JSON round-trip (cached NaNs skipped cleanly)
+    let mut ns = NetStat::default();
+    let _ = ns
+        .update_get_stats(
+            Some(0),
+            "00:11:22:33:44:55",
+            "aa:bb:cc:dd:ee:ff",
+            "10.0.0.1",
+            "1234",
+            "10.0.0.2",
+            "80",
+            64.0,
+            100.0,
+        )
+        .unwrap();
+    let ns_json = serde_json::to_string(&ns).unwrap();
+    let mut ns_restored: NetStat = serde_json::from_str(&ns_json).unwrap();
+    let v1 = ns
+        .update_get_stats(
+            Some(0),
+            "00:11:22:33:44:55",
+            "aa:bb:cc:dd:ee:ff",
+            "10.0.0.1",
+            "1234",
+            "10.0.0.2",
+            "80",
+            128.0,
+            100.5,
+        )
+        .unwrap();
+    let v2 = ns_restored
+        .update_get_stats(
+            Some(0),
+            "00:11:22:33:44:55",
+            "aa:bb:cc:dd:ee:ff",
+            "10.0.0.1",
+            "1234",
+            "10.0.0.2",
+            "80",
+            128.0,
+            100.5,
+        )
+        .unwrap();
+    assert_eq!(v1, v2);
+}
+
+#[test]
+fn test_afterimage_eviction_and_dos_memory_bound() {
+    // 1. Direct clean_old_records reclaims decayed 1D + linked 2D slots
+    let mut db = IncStatDB::new(10, None);
+    db.update_get_1d2d_stats("10.0.0.1", "10.0.0.2", 0.0, 100.0, 1.0)
+        .unwrap();
+    assert_eq!(db.len(), 2);
+    assert_eq!(db.num_covs(), 1);
+    // After 20s with lambda=1.0, weight decays by 2^-20 < 1e-5
+    let removed = db.clean_old_records(1e-3, 20.0);
+    assert_eq!(removed, 2);
+    assert_eq!(db.len(), 0);
+    assert_eq!(db.num_covs(), 0);
+
+    // 2. Evict-on-full bounds memory under random-IP flood (NDSS'18 Section VI)
+    let mut ns = NetStat::new(Some(vec![5.0, 1.0]), 8, 4)
+        .with_eviction(Some(50), 1e-3, true)
+        .unwrap();
+    for i in 0..200u32 {
+        let src_ip = format!("192.168.{}.{}", (i >> 8) & 0xff, i & 0xff);
+        let dst_ip = "10.0.0.1";
+        let vec = ns
+            .update_get_stats(
+                Some(0),
+                "00:11:22:33:44:55",
+                "aa:bb:cc:dd:ee:ff",
+                &src_ip,
+                "12345",
+                dst_ip,
+                "80",
+                64.0,
+                i as f64 * 0.5,
+            )
+            .unwrap();
+        assert_eq!(vec.len(), 40);
+        assert!(vec.iter().all(|v| v.is_finite()));
+    }
+    // Host table and overall entries remain strictly bounded despite 200 distinct source IPs
+    assert!(ns.total_entries() <= 160);
+}
+
+#[test]
+fn test_afterimage_modes_stable_and_paper115() {
+    // 1. CompatStable keeps 100 features and clamps pcc to [-1, 1] without explosion on constant streams
+    let mut ns_stable = NetStat::default().with_mode(AfterImageMode::CompatStable);
+    assert_eq!(ns_stable.num_features(), 100);
+    for i in 0..50 {
+        let t = 1000.0 + (i as f64) * 0.037;
+        let v = ns_stable
+            .update_get_stats(
+                Some(0),
+                "00:11:22:33:44:55",
+                "aa:bb:cc:dd:ee:ff",
+                "10.0.0.1",
+                "50000",
+                "10.0.0.2",
+                "443",
+                60.0, // constant packet size -> catastrophic cancellation hazard in naive var
+                t,
+            )
+            .unwrap();
+        // Check all pcc columns (last column of every 7-tuple in HH and HpHp)
+        for lam_i in 0..5 {
+            let hh_pcc = v[15 + lam_i * 7 + 6];
+            let hp_pcc = v[65 + lam_i * 7 + 6];
+            assert!((-1.0..=1.0).contains(&hh_pcc), "hh_pcc={hh_pcc}");
+            assert!((-1.0..=1.0).contains(&hp_pcc), "hp_pcc={hp_pcc}");
+        }
+    }
+
+    // 2. Paper115 extracts 115 features (MI + H + HH + HH_jit + HpHp), outputs std (not var),
+    //    and zeroes HpHp for non-TCP/UDP packets (ARP / ICMP)
+    let mut ns_paper = NetStat::default().with_mode(AfterImageMode::Paper115);
+    assert_eq!(ns_paper.num_features(), 115);
+    let headers = ns_paper.get_net_stat_headers();
+    assert_eq!(headers.len(), 115);
+    assert_eq!(headers[0], "MI_dir_5_weight");
+    assert_eq!(headers[15], "H_5_weight");
+    assert_eq!(headers[30], "HH_5_weight_0");
+    assert_eq!(headers[65], "HH_jit_5_weight");
+    assert_eq!(headers[80], "HpHp_5_weight_0");
+
+    // Non-TCP/UDP (ARP) zeroes all 35 HpHp features [80..115]
+    let v_arp = ns_paper
+        .update_get_stats(
+            Some(0),
+            "00:11:22:33:44:55",
+            "ff:ff:ff:ff:ff:ff",
+            "10.0.0.1",
+            "arp",
+            "10.0.0.2",
+            "arp",
+            42.0,
+            100.0,
+        )
+        .unwrap();
+    assert_eq!(v_arp.len(), 115);
+    assert!(v_arp[80..115].iter().all(|&x| x == 0.0));
+
+    // TCP traffic populates HpHp and outputs actual std (~50.0 for sizes 100 and 200)
+    let _ = ns_paper
+        .update_get_stats(
+            Some(0),
+            "00:11:22:33:44:55",
+            "aa:bb:cc:dd:ee:ff",
+            "10.0.0.1",
+            "12345",
+            "10.0.0.2",
+            "80",
+            100.0,
+            100.0,
+        )
+        .unwrap();
+    let v_tcp = ns_paper
+        .update_get_stats(
+            Some(0),
+            "00:11:22:33:44:55",
+            "aa:bb:cc:dd:ee:ff",
+            "10.0.0.1",
+            "12345",
+            "10.0.0.2",
+            "80",
+            200.0,
+            100.0, // dt=0 -> equal weight 1 each, mean=150, std=50 (var would be 2500)
+        )
+        .unwrap();
+    let h_std = v_tcp[15 + 2]; // H_5_std (after ARP 42 + TCP 100 + TCP 200)
+    assert!(h_std < 100.0, "Paper115 must emit std not var, got {h_std}");
+    let hp_std = v_tcp[80 + 2]; // HpHp_5_std of [100, 200] -> 50.0
+    assert!(
+        (hp_std - 50.0).abs() < 1e-6,
+        "expected std=50.0, got {hp_std}"
+    );
+}
+
+#[test]
+fn test_kitnet_threshold_calibration_and_custom_feature_map_grace() {
+    // 1. Custom feature_map with fm_grace_period=None defaults fm_grace to 0 (not ad_grace)
+    let mut kn_custom = kitsune_rs::KitNET::new(
+        4,
+        2,
+        None,
+        10,
+        0.1,
+        0.75,
+        Some(vec![vec![0, 1], vec![2, 3]]),
+    )
+    .unwrap();
+    assert_eq!(kn_custom.fm_grace_period(), 0);
+    assert_eq!(kn_custom.phase(), KitNetPhase::AnomalyDetectorTraining);
+    for i in 0..11 {
+        let s = kn_custom
+            .process(&[1.0 + (i as f64) * 0.01, 2.0, 3.0, 4.0])
+            .unwrap();
+        assert_eq!(s, 0.0);
+    }
+    assert_eq!(kn_custom.phase(), KitNetPhase::Executing);
+    assert!(kn_custom.max_train_rmse() > 0.0);
+    assert!(kn_custom.threshold_phi(1.5) > kn_custom.max_train_rmse());
+
+    // 2. Log-normal calibrator distinguishes benign vs spike
+    let cal = LogNormalCalibrator::fit(&[0.02, 0.025, 0.019, 0.022, 0.021, 0.024]);
+    let th = cal.threshold_for_alpha(0.001).unwrap();
+    assert!(th > 0.025 && th < 0.1);
+    assert!(cal.p_value(1.0).unwrap() < 1e-6);
+    assert!(cal.p_value(0.022).unwrap() > 0.2);
+
+    // 3. End-to-end pre-trained model loading skips training and scores from packet 1
+    let mac_a = [0x00, 0x10, 0x20, 0x30, 0x40, 0x50];
+    let mac_b = [0x00, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0];
+    let mut packets = Vec::new();
+    let mut t = 1_700_000_000.0;
+    for i in 0..80 {
+        t += 0.1;
+        packets.push((
+            t,
+            build_ipv4_tcp_frame(
+                mac_a,
+                mac_b,
+                [10, 0, 0, 2],
+                [10, 0, 0, 1],
+                50000,
+                443,
+                24 + (i % 4),
+            ),
+        ));
+    }
+    let pcap = encode_pcap(&packets);
+    let cfg = KitsuneConfig {
+        max_autoencoder_size: 10,
+        fm_grace_period: Some(15),
+        ad_grace_period: 40,
+        feature_mode: AfterImageMode::Paper115,
+        ..Default::default()
+    };
+    let mut trainer = Kitsune::from_bytes(&pcap, cfg.clone()).unwrap();
+    assert_eq!(trainer.num_features(), 115);
+    let _ = trainer.process_all().unwrap();
+    assert_eq!(trainer.anom_detector().phase(), KitNetPhase::Executing);
+    assert!(trainer.anom_detector().max_train_rmse() > 0.0);
+    assert!(trainer.anom_detector().threshold_for_alpha(0.001).is_some());
+
+    // Score a new capture from packet 1 using the pre-trained model
+    let pretrained = trainer.anom_detector().clone();
+    let mut scorer = Kitsune::from_bytes_with_model(&pcap, pretrained, cfg).unwrap();
+    let first_score = scorer.proc_next_packet().unwrap().unwrap();
+    assert!(
+        first_score > 0.0,
+        "pre-trained model must score immediately on packet 1"
+    );
+
+    // Mismatched feature count (115-feature model on 100-feature Compat extractor) returns Err
+    let bad_cfg = KitsuneConfig {
+        feature_mode: AfterImageMode::Compat,
+        ..Default::default()
+    };
+    assert!(
+        Kitsune::from_bytes_with_model(&pcap, trainer.anom_detector().clone(), bad_cfg).is_err()
+    );
+}
+
+#[cfg(all(feature = "cli", feature = "serde"))]
+#[test]
+fn test_cli_stdin_streaming_load_model_and_thresholds() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mac_a = [0x00, 0x10, 0x20, 0x30, 0x40, 0x50];
+    let mac_b = [0x00, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0];
+    let mut packets = Vec::new();
+    let mut t = 1_700_000_000.0;
+    for i in 0..80 {
+        t += 0.1;
+        packets.push((
+            t,
+            build_ipv4_tcp_frame(
+                mac_a,
+                mac_b,
+                [10, 0, 0, 2],
+                [10, 0, 0, 1],
+                50000,
+                443,
+                24 + (i % 3),
+            ),
+        ));
+    }
+    let pcap = encode_pcap(&packets);
+
+    let bin = env!("CARGO_BIN_EXE_kitsune");
+    let model_path = std::env::temp_dir().join(format!(
+        "kitsune_rs_cli_test_model_{}.json",
+        std::process::id()
+    ));
+
+    // 1. Pipe raw PCAP into `kitsune run - --mode paper115 --save-model ...`
+    let mut child = Command::new(bin)
+        .args([
+            "run",
+            "-",
+            "--mode",
+            "paper115",
+            "--fm-grace",
+            "15",
+            "--ad-grace",
+            "35",
+            "--beta",
+            "1.0",
+            "--alpha",
+            "0.05",
+            "--cleanup-interval",
+            "20",
+            "--evict-on-full",
+            "--save-model",
+            model_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kitsune binary");
+    child.stdin.as_mut().unwrap().write_all(&pcap).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stdin run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("features=115"), "stderr={stderr}");
+    assert!(stderr.contains("executed=29"), "stderr={stderr}");
+    assert!(model_path.exists());
+
+    // 2. Load the saved model and score all 80 piped packets immediately
+    let mut child2 = Command::new(bin)
+        .args([
+            "run",
+            "-",
+            "--mode",
+            "paper115",
+            "--load-model",
+            model_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kitsune binary");
+    child2.stdin.as_mut().unwrap().write_all(&pcap).unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(
+        out2.status.success(),
+        "load-model run failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(stderr2.contains("executed=80"), "stderr2={stderr2}");
+
+    // 3. Pipe raw PCAP into `kitsune extract - --mode paper115 --limit 3`
+    let mut child3 = Command::new(bin)
+        .args(["extract", "-", "--mode", "paper115", "--limit", "3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kitsune binary");
+    child3.stdin.as_mut().unwrap().write_all(&pcap).unwrap();
+    let out3 = child3.wait_with_output().unwrap();
+    assert!(out3.status.success());
+    let lines: Vec<&str> = std::str::from_utf8(&out3.stdout).unwrap().lines().collect();
+    assert_eq!(lines.len(), 4); // 1 header + 3 rows
+    assert_eq!(lines[0].split(',').count(), 115);
+    assert_eq!(lines[1].split(',').count(), 115);
+
+    let _ = std::fs::remove_file(model_path);
+}
+
+#[test]
+fn test_decay_underflow_invalidates_cached_stats() {
+    let mut stat = kitsune_rs::IncStat::new(5.0, "hostA", 0.0, false);
+    // Insert via IncStatDB so cur_mean/cur_var/cur_std get populated
+    let mut db = IncStatDB::new(16, None);
+    let _ = db
+        .update_get_1d2d_stats("10.0.0.1", "10.0.0.2", 0.0, 120.0, 5.0)
+        .unwrap();
+    let _ = db
+        .update_get_1d2d_stats("10.0.0.2", "10.0.0.1", 0.1, 240.0, 5.0)
+        .unwrap();
+    // Populate caches on 10.0.0.2
+    let before = db.get_1d_stats("10.0.0.2", 5.0);
+    assert!(before[1] > 200.0);
+
+    // After 500s at lambda=5.0, 2^(-2500) underflows to 0.0; updating 10.0.0.1 decays 10.0.0.2 to w=0
+    let _ = db
+        .update_get_1d2d_stats("10.0.0.1", "10.0.0.2", 500.0, 100.0, 5.0)
+        .unwrap();
+    let after = db.get_1d_stats("10.0.0.2", 5.0);
+    assert_eq!(after[0], 0.0);
+    assert_eq!(
+        after[1], 0.0,
+        "stale cached mean must be cleared when w underflows to 0"
+    );
+    assert_eq!(
+        after[2], 0.0,
+        "stale cached var must be cleared when w underflows to 0"
+    );
+
+    // Direct IncStat check
+    stat.cf1 = 100.0;
+    stat.cf2 = 10_000.0;
+    stat.w = 1.0;
+    assert_eq!(stat.mean(), 100.0);
+    stat.process_decay(500.0);
+    assert_eq!(stat.weight(), 0.0);
+    assert_eq!(stat.mean(), 0.0);
+    assert_eq!(stat.var(), 0.0);
+    assert_eq!(stat.std(), 0.0);
+}
+
+#[test]
+fn test_paper115_channel_limit_and_icmp_quoted_socket_isolation() {
+    // 1. Paper115 scales HH channel table limit to host_limit^2 (not host_limit)
+    let mut ns = NetStat::new(Some(vec![1.0]), 16, 4);
+    assert_eq!(ns.channel_limit(), 16);
+    ns.set_mode(AfterImageMode::Paper115);
+    assert_eq!(ns.channel_limit(), 256);
+
+    // Insert 20 distinct host pairs (40 directed HH entries > host_limit=16, <= 256)
+    for i in 0..20u32 {
+        let src = format!("10.0.0.{}", (i % 10) + 1);
+        let dst = format!("10.0.1.{}", (i / 2) + 1);
+        let v = ns
+            .update_get_stats(
+                Some(0),
+                "00:11:22:33:44:55",
+                "aa:bb:cc:dd:ee:ff",
+                &src,
+                "12345",
+                &dst,
+                "80",
+                64.0,
+                i as f64 * 0.1,
+            )
+            .unwrap();
+        assert_eq!(v.len(), 23);
+    }
+
+    // 2. ICMP Destination Unreachable quoting inner TCP must NOT populate HpHp in Paper115
+    //    (both via raw PCAP and via tshark TSV), while Compat keeps tshark port parity.
+    let mac_a = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let mac_b = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    let pcap = encode_pcap(&[(
+        1000.0,
+        build_icmp_unreach_with_inner_tcp(mac_b, mac_a, [10, 0, 0, 2], [10, 0, 0, 1], 51234, 80),
+    )]);
+    let mut fe_paper = FeatureExtractor::from_source(
+        PacketSource::from_bytes(&pcap).unwrap(),
+        None,
+        NetStat::default().with_mode(AfterImageMode::Paper115),
+    );
+    let vec_pcap = fe_paper.next_vector().unwrap().unwrap();
+    assert!(!fe_paper.last_packet().has_socket);
+    assert_eq!(fe_paper.last_packet().src_proto, "51234");
+    assert!(
+        vec_pcap[80..115].iter().all(|&x| x == 0.0),
+        "Paper115 must zero HpHp on ICMP error packets quoting inner TCP"
+    );
+
+    let tsv = "\
+frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst
+1000.0\t70\taa:bb:cc:dd:ee:ff\t00:11:22:33:44:55\t10.0.0.2\t10.0.0.1\t51234\t80\t\t\t3\t0\t\t\t\t\t\t\t
+";
+    let mut fe_tsv = FeatureExtractor::from_reader_with_net_stat(
+        tsv.as_bytes(),
+        CaptureFormat::Tsv,
+        None,
+        NetStat::default().with_mode(AfterImageMode::Paper115),
+    )
+    .unwrap();
+    let vec_tsv = fe_tsv.next_vector().unwrap().unwrap();
+    assert!(!fe_tsv.last_packet().has_socket);
+    assert!(vec_tsv[80..115].iter().all(|&x| x == 0.0));
+}
+
+#[test]
+fn test_large_table_clock_eviction_bounds_memory_under_flood() {
+    // Table size > 256 exercises O(1) bounded clock-sampled eviction
+    let mut db = IncStatDB::new(512, Some(1.0));
+    db.set_eviction_policy(Some(1e-3), true).unwrap();
+    for i in 0..5_000u32 {
+        let key = format!("198.51.{}.{}", (i >> 8) & 0xff, i & 0xff);
+        db.update_get_1d_stats(&key, i as f64 * 0.0001, 64.0, 1.0, false)
+            .unwrap();
+        assert!(db.len() <= 512, "table exceeded capacity: {}", db.len());
+    }
+    assert_eq!(db.len(), 512);
+}
+
+#[test]
+fn test_kitnet_warmed_phi_calibration_phase_and_contamination_guard() {
+    // 1. Warmed-up φ reflects converged benign RMSE rather than untrained step-1 (~0.5)
+    let mut kn = kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig {
+        n_features: 6,
+        max_autoencoder_size: 3,
+        fm_grace_period: Some(20),
+        ad_grace_period: 600,
+        cal_grace_period: 50,
+        learning_rate: 0.1,
+        hidden_ratio: 0.75,
+        ..kitsune_rs::KitNetConfig::new(6)
+    })
+    .unwrap();
+
+    assert_eq!(kn.remaining_grace_packets(), 20 + 600 + 1 + 50);
+
+    // FM + AD training on clean periodic data
+    for i in 0..621 {
+        let f = (i % 7) as f64 * 0.1;
+        let s = kn
+            .process(&[1.0 + f, 2.0 + f, 3.0, 4.0, 5.0 - f, 6.0])
+            .unwrap();
+        assert_eq!(s, 0.0);
+    }
+    assert_eq!(kn.phase(), KitNetPhase::Calibrating);
+    assert_eq!(kn.remaining_grace_packets(), 50);
+    // Warmed-up AD φ is much smaller than untrained step-1 (~0.5)
+    assert!(
+        kn.max_train_rmse() < 0.25,
+        "warmed-up phi should be < 0.25, got {}",
+        kn.max_train_rmse()
+    );
+
+    // Calibration phase scores with frozen weights and calibrates φ & log-normal
+    for i in 0..50 {
+        let f = (i % 7) as f64 * 0.1;
+        let s = kn
+            .process(&[1.0 + f, 2.0 + f, 3.0, 4.0, 5.0 - f, 6.0])
+            .unwrap();
+        assert!(s > 0.0 && s.is_finite());
+    }
+    assert_eq!(kn.phase(), KitNetPhase::Executing);
+    assert_eq!(kn.n_calibrated(), 50);
+    assert_eq!(kn.remaining_grace_packets(), 0);
+    assert_eq!(kn.log_normal_calibrator().count(), 50);
+    assert!(kn.max_train_rmse() > 0.0 && kn.max_train_rmse() < 0.25);
+
+    // 2. Contamination-guarded training (`train_threshold` + `train_guarded`)
+    let mut kn_guarded = kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig {
+        n_features: 4,
+        max_autoencoder_size: 4,
+        fm_grace_period: Some(0),
+        ad_grace_period: 120,
+        train_threshold: Some(0.6),
+        feature_map: Some(vec![vec![0, 1, 2, 3]]),
+        ..kitsune_rs::KitNetConfig::new(4)
+    })
+    .unwrap();
+
+    for i in 0..121 {
+        let x = if (80..90).contains(&i) {
+            // Inject massive contaminated spike mid-training
+            [10_000.0, -5_000.0, 9_999.0, 8_888.0]
+        } else {
+            let d = (i % 5) as f64 * 0.01;
+            [1.0 + d, 2.0 + d, 3.0 - d, 4.0 + d]
+        };
+        let _ = kn_guarded.process(&x).unwrap();
+    }
+    assert_eq!(kn_guarded.phase(), KitNetPhase::Executing);
+    assert_eq!(
+        kn_guarded.n_skipped_contaminated(),
+        10,
+        "expected exactly the 10 contaminated spikes (80..90) to be skipped"
+    );
+    // Because spikes were skipped, benign score remains low and spike scores very high
+    let benign_s = kn_guarded.score(&[1.02, 2.02, 2.98, 4.02]).unwrap();
+    let spike_s = kn_guarded
+        .score(&[10_000.0, -5_000.0, 9_999.0, 8_888.0])
+        .unwrap();
+    assert!(
+        spike_s > benign_s * 10.0,
+        "benign={benign_s}, spike={spike_s}"
+    );
+
+    // Continual guarded training accepts benign and rejects spike
+    let (_sb, trained_benign) = kn_guarded
+        .train_guarded(&[1.02, 2.02, 2.98, 4.02], 0.6)
+        .unwrap();
+    let (_ss, trained_spike) = kn_guarded
+        .train_guarded(&[10_000.0, -5_000.0, 9_999.0, 8_888.0], 0.6)
+        .unwrap();
+    assert!(trained_benign);
+    assert!(!trained_spike);
+}
+
+#[test]
+fn test_max_entries_hard_cap_and_host_limit_eviction_bound() {
+    // 1. Reject max_entries < 5
+    let mut ns_bad = NetStat::default();
+    assert!(ns_bad.set_max_entries(Some(0)).is_err());
+    assert!(ns_bad.set_max_entries(Some(4)).is_err());
+
+    // 2. Hard max_entries cap strictly bounds total_entries() under IP + port flood in Compat and Paper115
+    for mode in [AfterImageMode::Compat, AfterImageMode::Paper115] {
+        let mut ns = NetStat::default()
+            .with_mode(mode)
+            .with_max_entries(200)
+            .unwrap()
+            .with_eviction(None, 1e-3, true)
+            .unwrap();
+        assert_eq!(ns.max_entries(), Some(200));
+
+        for i in 0..1_500u32 {
+            let src_ip = format!("198.51.{}.{}", (i >> 8) & 0xff, i & 0xff);
+            let sport = format!("{}", 20_000 + (i % 40_000));
+            let v = ns
+                .update_get_stats(
+                    Some(0),
+                    "00:11:22:33:44:55",
+                    "aa:bb:cc:dd:ee:ff",
+                    &src_ip,
+                    &sport,
+                    "10.0.0.1",
+                    "443",
+                    64.0,
+                    (i as f64) * 0.001,
+                )
+                .unwrap();
+            assert!(v.iter().all(|x| x.is_finite()));
+            assert!(
+                ns.total_entries() <= 200,
+                "mode={mode:?} exceeded hard cap 200 at pkt {i}: {}",
+                ns.total_entries()
+            );
+        }
+    }
+
+    // 3. KitsuneConfig with host_limit + evict_on_full (without session_limit or max_entries)
+    //    must bound HpHp and HH instead of leaving session_limit unbounded.
+    let cfg = KitsuneConfig {
+        feature_mode: AfterImageMode::Paper115,
+        host_limit: Some(16),
+        evict_on_full: true,
+        ..Default::default()
+    };
+    let mut ns = cfg.build_net_stat().unwrap();
+    for i in 0..600u32 {
+        let src_ip = format!("10.99.{}.{}", (i >> 8) & 0xff, i & 0xff);
+        let sport = format!("{}", 10_000 + i);
+        let _ = ns
+            .update_get_stats(
+                Some(0),
+                "00:11:22:33:44:55",
+                "aa:bb:cc:dd:ee:ff",
+                &src_ip,
+                &sport,
+                "10.0.0.1",
+                "80",
+                64.0,
+                (i as f64) * 0.001,
+            )
+            .unwrap();
+    }
+    // Linear cap: MI(160) + H(16) + HH(64) + HH_jit(64) + HpHp(256) = 560
+    assert!(
+        ns.total_entries() <= 560,
+        "host_limit+evict_on_full failed to bound sub-tables: {}",
+        ns.total_entries()
+    );
+}
+
+#[test]
+fn test_non_finite_input_rejection_and_extend_grace_on_skip() {
+    // 1. CorClust rejects NaN / Inf without poisoning its matrix
+    let mut cc = CorClust::new(3);
+    cc.update(&[1.0, 2.0, 3.0]).unwrap();
+    assert!(cc.update(&[1.0, f64::NAN, 3.0]).is_err());
+    assert!(cc.update(&[f64::INFINITY, 2.0, 3.0]).is_err());
+    assert_eq!(cc.num_samples(), 1);
+
+    // 2. DenoisingAutoencoder rejects NaN / Inf in train, execute, and reconstruct
+    let mut da = DenoisingAutoencoder::new(AutoencoderParams {
+        n_visible: 3,
+        n_hidden: 2,
+        grace_period: 1,
+        lr: 0.1,
+        ..Default::default()
+    })
+    .unwrap();
+    da.train(&[1.0, 2.0, 3.0]).unwrap();
+    assert!(da.train(&[1.0, f64::NAN, 3.0]).is_err());
+    assert!(da.execute(&[1.0, f64::NEG_INFINITY, 3.0]).is_err());
+    assert!(da.reconstruct(&[0.5, f64::NAN, 0.5]).is_err());
+    assert_eq!(da.n_trained(), 1);
+    assert!(da.execute(&[1.0, 2.0, 3.0]).unwrap().is_finite());
+
+    // 3. KitNET rejects non-finite vectors and supports extend_grace_on_skip
+    let mut kn = kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig {
+        n_features: 4,
+        max_autoencoder_size: 4,
+        fm_grace_period: Some(0),
+        ad_grace_period: 120,
+        train_threshold: Some(0.6),
+        extend_grace_on_skip: true,
+        feature_map: Some(vec![vec![0, 1, 2, 3]]),
+        ..kitsune_rs::KitNetConfig::new(4)
+    })
+    .unwrap();
+    assert!(kn.extend_grace_on_skip());
+    assert!(kn.process(&[1.0, f64::NAN, 3.0, 4.0]).is_err());
+
+    // Feed 121 packets where 15 are contaminated spikes
+    for i in 0..121 {
+        let x = if (80..95).contains(&i) {
+            [10_000.0, -5_000.0, 9_999.0, 8_888.0]
+        } else {
+            let d = (i % 5) as f64 * 0.01;
+            [1.0 + d, 2.0 + d, 3.0 - d, 4.0 + d]
+        };
+        assert_eq!(kn.process(&x).unwrap(), 0.0);
+    }
+    assert_eq!(kn.n_skipped_contaminated(), 15);
+    // Because extend_grace_on_skip=true, 15 more clean packets are still needed before Executing
+    assert_eq!(kn.phase(), KitNetPhase::AnomalyDetectorTraining);
+    assert_eq!(kn.n_effective_ad_trained(), 106);
+
+    for i in 0..15 {
+        let d = (i % 5) as f64 * 0.01;
+        assert_eq!(
+            kn.process(&[1.0 + d, 2.0 + d, 3.0 - d, 4.0 + d]).unwrap(),
+            0.0
+        );
+    }
+    assert_eq!(kn.phase(), KitNetPhase::Executing);
+    assert_eq!(kn.n_effective_ad_trained(), 121);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn test_warm_restart_kitsune_snapshot_parity() {
+    let mac_a = [0x00, 0x10, 0x20, 0x30, 0x40, 0x50];
+    let mac_b = [0x00, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0];
+    let mut packets = Vec::new();
+    let mut t = 1_700_000_000.0;
+    for i in 0..90 {
+        t += 0.05;
+        let frame = if i % 2 == 0 {
+            build_ipv4_tcp_frame(
+                mac_a,
+                mac_b,
+                [10, 0, 0, 2],
+                [10, 0, 0, 1],
+                50000,
+                443,
+                24 + (i % 5),
+            )
+        } else {
+            build_ipv4_tcp_frame(
+                mac_b,
+                mac_a,
+                [10, 0, 0, 1],
+                [10, 0, 0, 2],
+                443,
+                50000,
+                40 + (i % 7),
+            )
+        };
+        packets.push((t, frame));
+    }
+
+    let full_pcap = encode_pcap(&packets);
+    let tail_pcap = encode_pcap(&packets[65..]);
+
+    let cfg = KitsuneConfig {
+        max_autoencoder_size: 10,
+        fm_grace_period: Some(15),
+        ad_grace_period: 40,
+        feature_mode: AfterImageMode::Paper115,
+        ..Default::default()
+    };
+
+    // Uninterrupted run across all 90 packets
+    let mut continuous = Kitsune::from_bytes(&full_pcap, cfg.clone()).unwrap();
+    let mut cont_scores = Vec::new();
+    for _ in 0..65 {
+        cont_scores.push(continuous.proc_next_packet().unwrap().unwrap());
+    }
+    // Take warm-restart snapshot at packet 65
+    let snap_json = continuous.snapshot().to_json().unwrap();
+    for _ in 65..90 {
+        cont_scores.push(continuous.proc_next_packet().unwrap().unwrap());
+    }
+
+    // Restore snapshot on the remaining tail PCAP and verify bit-identical scores
+    let restored_snap = KitsuneSnapshot::from_json(&snap_json).unwrap();
+    let mut resumed = Kitsune::from_bytes_with_snapshot(&tail_pcap, restored_snap, None).unwrap();
+    let resumed_scores = resumed.process_all().unwrap();
+
+    assert_eq!(resumed_scores.len(), 25);
+    for (i, (&s_cont, &s_res)) in cont_scores[65..]
+        .iter()
+        .zip(resumed_scores.iter())
+        .enumerate()
+    {
+        assert!(
+            (s_cont - s_res).abs() < 1e-12,
+            "warm-restart mismatch at tail pkt {i}: continuous={s_cont} vs resumed={s_res}"
+        );
+    }
+
+    // NetStat standalone to_json / from_json round-trip
+    let ns_json = continuous.feature_extractor().net_stat().to_json().unwrap();
+    let ns_restored = NetStat::from_json(&ns_json).unwrap();
+    assert_eq!(ns_restored.num_features(), 115);
+}
+
+#[test]
+fn test_ipv6_ah_extension_header_and_cli_new_flags() {
+    // 1. Ethernet + IPv6 + AH (next header = 51, hdr_ext_len = 4 -> 24B AH) + TCP
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]); // dst MAC
+    frame.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]); // src MAC
+    frame.extend_from_slice(&0x86ddu16.to_be_bytes()); // IPv6
+                                                       // IPv6 header (40 bytes): version=6, payload_len=24+20=44, next_header=51 (AH), hop=64
+    frame.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+    frame.extend_from_slice(&44u16.to_be_bytes());
+    frame.push(51); // AH
+    frame.push(64);
+    frame.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    frame.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    // AH header (24 bytes): next_header=6 (TCP), payload_len=4 ((4+2)*4 = 24 bytes)
+    frame.push(6);
+    frame.push(4);
+    frame.extend_from_slice(&[0u8; 22]);
+    // TCP header (20 bytes): sport=44321, dport=8443
+    frame.extend_from_slice(&44321u16.to_be_bytes());
+    frame.extend_from_slice(&8443u16.to_be_bytes());
+    frame.extend_from_slice(&[0u8; 16]);
+
+    let pcap = encode_pcap(&[(1_700_000_000.0, frame)]);
+    let mut src = PacketSource::from_bytes(&pcap).unwrap();
+    let mut rec = PacketRecord::with_capacity();
+    assert!(src.next_packet_into(&mut rec).unwrap());
+    assert_eq!(rec.ip_type, Some(1));
+    assert_eq!(rec.src_ip, "2001:db8::1");
+    assert_eq!(rec.dst_ip, "2001:db8::2");
+    assert_eq!(rec.src_proto, "44321");
+    assert_eq!(rec.dst_proto, "8443");
+    assert!(rec.has_socket);
+
+    // 2. CLI --seed, --lambdas, --max-entries, --alert-format jsonl, --save-state / --load-state
+    #[cfg(all(feature = "cli", feature = "serde"))]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mac_a = [0x00, 0x10, 0x20, 0x30, 0x40, 0x50];
+        let mac_b = [0x00, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0];
+        let mut pkts = Vec::new();
+        let mut ts = 1_700_000_000.0;
+        for i in 0..70 {
+            ts += 0.1;
+            pkts.push((
+                ts,
+                build_ipv4_tcp_frame(
+                    mac_a,
+                    mac_b,
+                    [10, 0, 0, 2],
+                    [10, 0, 0, 1],
+                    50000,
+                    443,
+                    24 + (i % 3),
+                ),
+            ));
+        }
+        let test_pcap = encode_pcap(&pkts);
+        let bin = env!("CARGO_BIN_EXE_kitsune");
+        let state_path = std::env::temp_dir().join(format!(
+            "kitsune_rs_cli_state_test_{}.json",
+            std::process::id()
+        ));
+
+        let mut child = Command::new(bin)
+            .args([
+                "run",
+                "-",
+                "--mode",
+                "paper115",
+                "--lambdas",
+                "5,1,0.1",
+                "--seed",
+                "42",
+                "--max-entries",
+                "200",
+                "--evict-on-full",
+                "--fm-grace",
+                "10",
+                "--ad-grace",
+                "30",
+                "--threshold",
+                "0.0",
+                "--alert-format",
+                "jsonl",
+                "--save-state",
+                state_path.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kitsune");
+        child.stdin.as_mut().unwrap().write_all(&test_pcap).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "jsonl/save-state failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("features=69"),
+            "3 lambdas * 23 = 69, stderr={stderr}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let first_alert = stdout.lines().next().expect("at least one JSONL alert");
+        let parsed: serde_json::Value = serde_json::from_str(first_alert).expect("valid JSONL");
+        assert_eq!(parsed["event"], "alert");
+        assert_eq!(parsed["src_ip"], "10.0.0.2");
+        assert!(state_path.exists());
+
+        // Resume from full warm-restart state snapshot
+        let mut child2 = Command::new(bin)
+            .args(["run", "-", "--load-state", state_path.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kitsune");
+        child2
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&test_pcap)
+            .unwrap();
+        let out2 = child2.wait_with_output().unwrap();
+        assert!(
+            out2.status.success(),
+            "load-state failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        let stderr2 = String::from_utf8_lossy(&out2.stderr);
+        assert!(stderr2.contains("features=69"), "stderr2={stderr2}");
+        assert!(stderr2.contains("executed=70"), "stderr2={stderr2}");
+
+        let _ = std::fs::remove_file(state_path);
+    }
+}
+
+#[test]
+fn test_edge_cases_small_alpha_limit_shrink_nonfinite_and_corrupted_json() {
+    // 1. LogNormalCalibrator::threshold_for_alpha handles ultra-small alpha without NaN
+    let cal = LogNormalCalibrator::fit(&[0.01, 0.012, 0.015, 0.011, 0.013, 0.014]);
+    for &alpha in &[1e-12, 1e-17, 1e-50, 1e-100] {
+        let th = cal.threshold_for_alpha(alpha).unwrap();
+        assert!(th.is_finite() && th > 0.0, "alpha={alpha} yielded th={th}");
+    }
+
+    // 2. Minimum max_entries = 7 works for 2D channels (HH + HpHp) in both Compat & Paper115,
+    //    rejects < 7, handles usize::MAX without overflow, and shrinking budget evicts cleanly.
+    let mut ns_check = NetStat::default();
+    assert!(ns_check.set_max_entries(Some(6)).is_err());
+    assert!(ns_check.set_max_entries(Some(usize::MAX)).is_ok());
+
+    for mode in [AfterImageMode::Compat, AfterImageMode::Paper115] {
+        let mut ns = NetStat::new(Some(vec![1.0]), 16, 4)
+            .with_mode(mode)
+            .with_max_entries(7)
+            .unwrap()
+            .with_eviction(None, 1e-3, true)
+            .unwrap();
+        for i in 0..20u32 {
+            let src = format!("10.0.0.{}", i + 1);
+            let v = ns
+                .update_get_stats(
+                    Some(0),
+                    "00:11:22:33:44:55",
+                    "aa:bb:cc:dd:ee:ff",
+                    &src,
+                    "12345",
+                    "10.0.1.1",
+                    "443",
+                    64.0,
+                    i as f64 * 0.1,
+                )
+                .unwrap();
+            assert!(v.iter().all(|x| x.is_finite()));
+            assert!(ns.total_entries() <= 7);
+        }
+    }
+
+    // Shrinking limit on a populated IncStatDB with evict_on_full evicts down to new limit
+    let mut db = IncStatDB::new(50, Some(1.0));
+    db.set_eviction_policy(Some(1e-3), true).unwrap();
+    for i in 0..40 {
+        db.update_get_1d_stats(&format!("h{i}"), i as f64 * 0.01, 64.0, 1.0, false)
+            .unwrap();
+    }
+    assert_eq!(db.len(), 40);
+    db.set_limit(10);
+    db.update_get_1d_stats("h_new", 1.0, 64.0, 1.0, false)
+        .unwrap();
+    assert!(db.len() <= 10);
+
+    // 3. Reject non-finite timestamps/values in TsvReader, NetStat, and IncStatDB
+    let bad_tsv = "\
+frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst
+NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\t\t\t\t\t\t\t\t\t\t
+";
+    let mut fe =
+        FeatureExtractor::from_reader(bad_tsv.as_bytes(), CaptureFormat::Tsv, None).unwrap();
+    assert!(fe.next_vector().is_err());
+
+    let mut ns_nf = NetStat::default();
+    assert!(ns_nf
+        .update_get_stats(
+            Some(0),
+            "00:11:22:33:44:55",
+            "aa:bb:cc:dd:ee:ff",
+            "10.0.0.1",
+            "1234",
+            "10.0.0.2",
+            "80",
+            f64::NAN,
+            1.0
+        )
+        .is_err());
+    assert!(db
+        .update_get_1d_stats("k", f64::INFINITY, 64.0, 1.0, false)
+        .is_err());
+
+    // 4. Corrupted NetStat / KitNET JSON fails validation cleanly without panicking
+    #[cfg(feature = "serde")]
+    {
+        let mut ns_ser = NetStat::new(Some(vec![1.0]), 16, 4);
+        ns_ser
+            .update_get_stats(
+                Some(0),
+                "00:11:22:33:44:55",
+                "aa:bb:cc:dd:ee:ff",
+                "10.0.0.1",
+                "1234",
+                "10.0.0.2",
+                "80",
+                64.0,
+                1.0,
+            )
+            .unwrap();
+        let valid_json = ns_ser.to_json().unwrap();
+        let corrupted_inline = valid_json.replace("\"inline_len\":1", "\"inline_len\":9");
+        assert!(NetStat::from_json(&corrupted_inline).is_err());
+        let corrupted_count = valid_json.replace("\"total_entries\":1", "\"total_entries\":99");
+        assert!(NetStat::from_json(&corrupted_count).is_err());
+
+        // Corrupted trained KitNET with null norm_min must be rejected
+        let mut kn = KitNET::new(
+            4,
+            2,
+            Some(0),
+            5,
+            0.1,
+            0.75,
+            Some(vec![vec![0, 1], vec![2, 3]]),
+        )
+        .unwrap();
+        for i in 0..6 {
+            kn.process(&[i as f64, 1.0, 2.0, 3.0]).unwrap();
+        }
+        let kn_json = kn.to_json().unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&kn_json).unwrap();
+        val["ensemble_layer"][0]["norm_min"][0] = serde_json::Value::Null;
+        assert!(KitNET::from_json(&val.to_string()).is_err());
+    }
+}
