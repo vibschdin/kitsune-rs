@@ -124,7 +124,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build native kitsune CLI
-        run: cargo build --release --locked --bin kitsune --target ${{ matrix.target }}
+        run: cargo build --release --bin kitsune --target ${{ matrix.target }}
 
       - name: Smoke test binary (Unix)
         if: runner.os != 'Windows'
