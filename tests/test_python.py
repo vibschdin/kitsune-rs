@@ -644,3 +644,137 @@ def test_hard_max_entries_nan_guards_direct_thresholds_and_warm_state(
     # so fewer than 54 packets reach execution.
     exec_field = err_out.split("executed=")[1].split(" ")[0]
     assert int(exec_field) < (85 - 31)
+
+
+def test_rust_and_python_cli_exact_parity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess
+
+    from kitsune_rs._cli import main as cli_main
+
+    pcap_path = _make_synthetic_pcap(tmp_path / "parity.pcap", n_benign=45, n_attack=15)
+
+    # 1. -V / --version output matches Rust CLI (`kitsune <version>`)
+    for ver_flag in ("-V", "--version"):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main([ver_flag])
+        assert exc_info.value.code == 0
+        assert capsys.readouterr().out.strip() == f"kitsune {kitsune_rs.__version__}"
+
+    # 2. --alert-format accepts case-insensitive aliases (plain, json) and rejects bad
+    for fmt_alias in ("plain", "TEXT", "json", "JSONL"):
+        rc = cli_main(
+            [
+                "run",
+                str(pcap_path),
+                "--fm-grace",
+                "10",
+                "--ad-grace",
+                "20",
+                "--threshold",
+                "0.0",
+                "--alert-format",
+                fmt_alias,
+                "--quiet",
+            ]
+        )
+        assert rc == 0
+        assert len(capsys.readouterr().out.strip().splitlines()) > 0
+
+    assert cli_main(["run", str(pcap_path), "--alert-format", "yaml", "--quiet"]) == 1
+    assert "Invalid --alert-format" in capsys.readouterr().err
+
+    # 3. Direct zero-clone Kitsune.n_executed property
+    k_chk = Kitsune(pcap_path, fm_grace_period=10, ad_grace_period=20)
+    k_chk.process_all()
+    assert k_chk.n_executed == k_chk.anom_detector.n_executed == 29
+
+    # 4. Byte-for-byte parity against native Rust `kitsune` binary when present
+    repo_root = Path(__file__).resolve().parent.parent
+    rust_bin = next(
+        (
+            cand
+            for cand in (
+                repo_root / "target" / "release" / "kitsune",
+                repo_root / "target" / "debug" / "kitsune",
+            )
+            if cand.is_file()
+        ),
+        None,
+    )
+    if rust_bin is None:
+        return
+
+    # Version string parity
+    rs_ver = subprocess.run(
+        [str(rust_bin), "-V"], capture_output=True, text=True, check=True
+    )
+    assert rs_ver.stdout.strip() == f"kitsune {kitsune_rs.__version__}"
+
+    # Text alerts + CSV + opened stderr header parity
+    rs_csv = tmp_path / "rust.csv"
+    py_csv = tmp_path / "py.csv"
+    common_args = [
+        "run",
+        str(pcap_path),
+        "--fm-grace",
+        "10",
+        "--ad-grace",
+        "20",
+        "--alpha",
+        "0.5",
+        "--threshold",
+        "0.0",
+    ]
+    rs_run = subprocess.run(
+        [str(rust_bin), *common_args, "--output", str(rs_csv)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rc_py = cli_main([*common_args, "--output", str(py_csv)])
+    assert rc_py == 0
+    py_cap = capsys.readouterr()
+
+    assert rs_run.stdout == py_cap.out
+    assert rs_csv.read_text(encoding="utf-8") == py_csv.read_text(encoding="utf-8")
+    assert rs_run.stderr.splitlines()[0] == py_cap.err.splitlines()[0]
+    assert (
+        rs_run.stderr.splitlines()[-1].split(" | ", 1)[1]
+        == py_cap.err.splitlines()[-1].split(" | ", 1)[1]
+    )
+
+    # JSONL alerts byte-for-byte parity
+    rs_jsonl = subprocess.run(
+        [str(rust_bin), *common_args, "--alert-format", "json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rc_py_j = cli_main([*common_args, "--alert-format", "json"])
+    assert rc_py_j == 0
+    py_jsonl = capsys.readouterr().out
+    assert rs_jsonl.stdout == py_jsonl
+
+    # Extract CSV byte-for-byte parity
+    rs_ext = subprocess.run(
+        [
+            str(rust_bin),
+            "extract",
+            str(pcap_path),
+            "--mode",
+            "paper115",
+            "--limit",
+            "5",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rc_py_e = cli_main(
+        ["extract", str(pcap_path), "--mode", "paper115", "--limit", "5"]
+    )
+    assert rc_py_e == 0
+    py_ext = capsys.readouterr().out
+    assert rs_ext.stdout == py_ext

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from collections.abc import Sequence
@@ -12,6 +13,22 @@ from contextlib import nullcontext
 import numpy as np
 
 from . import FeatureExtractor, KitNET, Kitsune, __version__
+
+_VALID_MODES = frozenset(
+    {
+        "compat",
+        "legacy",
+        "kitsune-py",
+        "stable",
+        "compat_stable",
+        "compat-stable",
+        "paper",
+        "paper115",
+        "paper_115",
+        "paper-115",
+        "strict",
+    }
+)
 
 
 def _non_negative_int(value: str) -> int:
@@ -30,17 +47,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Parse CLI arguments and dispatch the ``kitsune`` console command."""
     parser = argparse.ArgumentParser(
         prog="kitsune",
-        description="High-performance online unsupervised NIDS (AfterImage + KitNET)",
+        description=(
+            "High-performance online unsupervised network intrusion detection "
+            "system (AfterImage + KitNET)"
+        ),
     )
     parser.add_argument(
-        "--version", action="version", version=f"kitsune-rs {__version__}"
+        "-V", "--version", action="version", version=f"kitsune {__version__}"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser(
         "run",
         help=(
-            "Run Kitsune anomaly detection on a .pcap/.pcapng/.tsv file "
+            "Run Kitsune anomaly detection on a .pcap, .pcapng, .tsv file, "
             "or '-' for stdin"
         ),
     )
@@ -180,8 +200,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument(
         "--alert-format",
         default="text",
-        choices=("text", "jsonl"),
-        help="Alert output format: text or jsonl (structured JSON Lines)",
+        help=(
+            "Alert output format: text (human-readable) or jsonl "
+            "(structured JSON Lines for SIEM) [default: text]"
+        ),
     )
     run_p.add_argument(
         "--load-model",
@@ -206,7 +228,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     ext_p = sub.add_parser(
-        "extract", help="Extract AfterImage features to CSV (supports '-' for stdin)"
+        "extract",
+        help=(
+            "Extract AfterImage network feature vectors to CSV (supports '-' for stdin)"
+        ),
     )
     ext_p.add_argument(
         "input", help="Input .pcap, .pcapng, or .tsv file ('-' reads from stdin)"
@@ -264,29 +289,83 @@ def _parse_lambdas(raw: str | None) -> list[float] | None:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if not parts:
         raise ValueError("--lambdas must contain at least one positive number")
-    return [float(p) for p in parts]
+    out: list[float] = []
+    for part in parts:
+        try:
+            out.append(float(part))
+        except ValueError as exc:
+            raise ValueError(f"Invalid lambda value '{part}': {exc}") from exc
+    return out
+
+
+def _parse_alert_format(raw: str) -> str:
+    norm = raw.strip().lower()
+    if norm in ("text", "plain"):
+        return "text"
+    if norm in ("jsonl", "json"):
+        return "jsonl"
+    raise ValueError(f"Invalid --alert-format '{raw}' (expected 'text' or 'jsonl')")
+
+
+def _validate_mode(raw: str) -> None:
+    if raw.strip().lower() not in _VALID_MODES:
+        raise ValueError(
+            f"Invalid AfterImage mode '{raw}' "
+            "(expected 'compat', 'stable', or 'paper115')"
+        )
+
+
+def _format_alert_jsonl(
+    idx: int,
+    ts: float,
+    src_ip: str,
+    src_proto: str,
+    dst_ip: str,
+    dst_proto: str,
+    frame_len: int,
+    rmse: float,
+    p_val: float | None,
+) -> str:
+    ts_field = f"{ts:.9f}" if math.isfinite(ts) else "null"
+    rmse_field = f"{rmse:.10f}" if math.isfinite(rmse) else "null"
+    p_field = (
+        f',"p_value":{p_val:.6e}'
+        if (p_val is not None and math.isfinite(p_val))
+        else ""
+    )
+    return (
+        f'{{"event":"alert","packet_index":{idx},"timestamp":{ts_field},'
+        f'"src_ip":{json.dumps(src_ip, ensure_ascii=False)},'
+        f'"src_proto":{json.dumps(src_proto, ensure_ascii=False)},'
+        f'"dst_ip":{json.dumps(dst_ip, ensure_ascii=False)},'
+        f'"dst_proto":{json.dumps(dst_proto, ensure_ascii=False)},'
+        f'"frame_len":{frame_len},"rmse":{rmse_field}{p_field}}}'
+    )
 
 
 def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "run":
-        if args.threshold is not None and not np.isfinite(args.threshold):
+        if args.threshold is not None and not math.isfinite(args.threshold):
             raise ValueError(
                 f"--threshold must be a finite number, got {args.threshold}"
             )
-        if args.beta is not None and (not np.isfinite(args.beta) or args.beta <= 0.0):
+        if args.beta is not None and (not math.isfinite(args.beta) or args.beta <= 0.0):
             raise ValueError(
                 f"--beta must be a positive finite number, got {args.beta}"
             )
         if args.alpha is not None and (
-            not np.isfinite(args.alpha) or args.alpha <= 0.0 or args.alpha >= 1.0
+            not math.isfinite(args.alpha) or args.alpha <= 0.0 or args.alpha >= 1.0
         ):
             raise ValueError(f"--alpha must be in (0.0, 1.0), got {args.alpha}")
-        if args.load_model and args.load_state:
+        if args.load_model is not None and args.load_state is not None:
             raise ValueError("Cannot specify both --load-model and --load-state")
 
-        t0 = time.perf_counter()
+        alert_format = _parse_alert_format(args.alert_format)
         parsed_lambdas = _parse_lambdas(args.lambdas)
-        if args.load_state:
+        _validate_mode(args.mode)
+
+        t0 = time.perf_counter()
+        if args.load_state is not None:
             k = Kitsune.from_state(
                 args.input,
                 args.load_state,
@@ -294,7 +373,9 @@ def _dispatch(args: argparse.Namespace) -> int:
                 format=args.format,
             )
         else:
-            pretrained = KitNET.load(args.load_model) if args.load_model else None
+            pretrained = (
+                KitNET.load(args.load_model) if args.load_model is not None else None
+            )
             k = Kitsune(
                 args.input,
                 limit=args.limit,
@@ -342,7 +423,7 @@ def _dispatch(args: argparse.Namespace) -> int:
 
         if need_streaming_alerts:
             with (
-                open(args.output, "w", encoding="utf-8")
+                open(args.output, "w", encoding="utf-8", newline="\n")
                 if args.output is not None
                 else nullcontext()
             ) as csv_file:
@@ -363,7 +444,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                     if was_executing:
                         exec_count += 1
                         sum_exec_rmse += rmse
-                        max_rmse = max(max_rmse, rmse)
+                        if rmse > max_rmse:
+                            max_rmse = rmse
                         triggered = False
                         if args.threshold is not None and rmse >= args.threshold:
                             triggered = True
@@ -376,28 +458,29 @@ def _dispatch(args: argparse.Namespace) -> int:
                                 triggered = True
                         if triggered:
                             alerts += 1
-                            if args.alert_format == "jsonl":
-                                payload: dict[str, object] = {
-                                    "event": "alert",
-                                    "packet_index": idx,
-                                    "timestamp": ts,
-                                    "src_ip": src_ip,
-                                    "src_proto": src_proto,
-                                    "dst_ip": dst_ip,
-                                    "dst_proto": dst_proto,
-                                    "frame_len": frame_len,
-                                    "rmse": rmse,
-                                }
-                                if args.alpha is not None and p_val is not None:
-                                    payload["p_value"] = p_val
+                            if alert_format == "jsonl":
                                 print(
-                                    json.dumps(payload, separators=(",", ":")),
+                                    _format_alert_jsonl(
+                                        idx,
+                                        ts,
+                                        src_ip,
+                                        src_proto,
+                                        dst_ip,
+                                        dst_proto,
+                                        frame_len,
+                                        rmse,
+                                        p_val if args.alpha is not None else None,
+                                    ),
                                     flush=True,
                                 )
                             else:
                                 p_suffix = (
                                     f" p={p_val:.3e}"
-                                    if (args.alpha is not None and p_val is not None)
+                                    if (
+                                        args.alpha is not None
+                                        and p_val is not None
+                                        and math.isfinite(p_val)
+                                    )
                                     else ""
                                 )
                                 print(
@@ -417,21 +500,36 @@ def _dispatch(args: argparse.Namespace) -> int:
             total = k.packets_processed
             mean_r = sum_exec_rmse / exec_count if exec_count > 0 else 0.0
         else:
-            initial_executed = k.anom_detector.n_executed
-            scores = k.process_all()
-            total = len(scores)
-            exec_count = min(
-                total, max(0, k.anom_detector.n_executed - initial_executed)
-            )
-            exec_scores = (
-                scores[total - exec_count :]
-                if exec_count > 0
-                else np.empty(0, dtype=np.float64)
-            )
-            mean_r = float(np.mean(exec_scores)) if exec_count > 0 else 0.0
-            max_rmse = float(np.max(exec_scores)) if exec_count > 0 else 0.0
+            batch_size = 50_000
+            while True:
+                before_exec = k.n_executed
+                scores = k.process_batch(batch_size)
+                n_batch = len(scores)
+                if n_batch == 0:
+                    break
+                batch_exec = min(n_batch, max(0, k.n_executed - before_exec))
+                if batch_exec > 0:
+                    exec_slice = scores[n_batch - batch_exec :]
+                    exec_count += batch_exec
+                    sum_exec_rmse += float(np.sum(exec_slice))
+                    batch_max = float(np.max(exec_slice))
+                    if batch_max > max_rmse:
+                        max_rmse = batch_max
+                total_so_far = k.packets_processed
+                if not args.quiet and total_so_far % 50_000 == 0:
+                    elapsed_so_far = time.perf_counter() - t0
+                    rate_so_far = total_so_far / max(elapsed_so_far, 1e-9)
+                    print(
+                        f"[kitsune] processed {total_so_far} packets "
+                        f"({rate_so_far:.0f} pkt/s)",
+                        file=sys.stderr,
+                    )
+                if n_batch < batch_size:
+                    break
+            total = k.packets_processed
+            mean_r = sum_exec_rmse / exec_count if exec_count > 0 else 0.0
 
-        if args.save_model:
+        if args.save_model is not None:
             k.anom_detector.save(args.save_model)
             if not args.quiet:
                 print(
@@ -439,7 +537,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
 
-        if args.save_state:
+        if args.save_state is not None:
             k.save_state(args.save_state)
             if not args.quiet:
                 print(
@@ -472,7 +570,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             evict_on_full=args.evict_on_full,
         )
         with (
-            open(args.output, "w", encoding="utf-8")
+            open(args.output, "w", encoding="utf-8", newline="\n")
             if args.output is not None
             else nullcontext(sys.stdout)
         ) as out_stream:

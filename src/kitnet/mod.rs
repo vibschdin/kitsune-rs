@@ -27,6 +27,20 @@ pub enum KitNetPhase {
     Executing,
 }
 
+impl KitNetPhase {
+    /// Canonical lowercase name of this lifecycle phase
+    /// (`"feature_mapping"`, `"ad_training"`, `"calibrating"`, or `"executing"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FeatureMapping => "feature_mapping",
+            Self::AnomalyDetectorTraining => "ad_training",
+            Self::Calibrating => "calibrating",
+            Self::Executing => "executing",
+        }
+    }
+}
+
 /// Builder / configuration parameters for [`KitNET`].
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

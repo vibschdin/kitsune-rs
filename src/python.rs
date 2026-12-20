@@ -4,8 +4,7 @@
 use crate::after_image::{AfterImageMode, IncStatDB, NetStat};
 use crate::error::{KitsuneError, Result};
 use crate::kitnet::{
-    AutoencoderParams, CorClust, DenoisingAutoencoder, KitNET, KitNetConfig, KitNetPhase,
-    LogNormalCalibrator,
+    AutoencoderParams, CorClust, DenoisingAutoencoder, KitNET, KitNetConfig, LogNormalCalibrator,
 };
 use crate::parser::{CaptureFormat, FeatureExtractor, PacketSource};
 #[cfg(feature = "serde")]
@@ -20,23 +19,6 @@ use pyo3::prelude::*;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
-
-fn mode_to_str(mode: AfterImageMode) -> &'static str {
-    match mode {
-        AfterImageMode::Compat => "compat",
-        AfterImageMode::CompatStable => "stable",
-        AfterImageMode::Paper115 => "paper115",
-    }
-}
-
-fn phase_to_str(phase: KitNetPhase) -> &'static str {
-    match phase {
-        KitNetPhase::FeatureMapping => "feature_mapping",
-        KitNetPhase::AnomalyDetectorTraining => "ad_training",
-        KitNetPhase::Calibrating => "calibrating",
-        KitNetPhase::Executing => "executing",
-    }
-}
 
 fn open_packet_source(
     path: &Path,
@@ -544,7 +526,7 @@ impl PyKitNET {
 
     #[getter]
     fn phase(&self) -> &'static str {
-        phase_to_str(self.inner.phase())
+        self.inner.phase().as_str()
     }
 
     #[getter]
@@ -779,7 +761,7 @@ impl PyIncStatDB {
 
     #[getter]
     fn mode(&self) -> &'static str {
-        mode_to_str(self.inner.mode())
+        self.inner.mode().as_str()
     }
 
     #[getter]
@@ -882,7 +864,7 @@ impl PyNetStat {
 
     #[getter]
     fn mode(&self) -> &'static str {
-        mode_to_str(self.inner.mode())
+        self.inner.mode().as_str()
     }
 
     #[getter]
@@ -1088,7 +1070,7 @@ impl PyFeatureExtractor {
 
     #[getter]
     fn mode(&self) -> &'static str {
-        mode_to_str(self.inner.net_stat().mode())
+        self.inner.net_stat().mode().as_str()
     }
 
     #[getter]
@@ -1108,11 +1090,7 @@ impl PyFeatureExtractor {
 
     #[getter]
     fn format(&self) -> &'static str {
-        match self.inner.format() {
-            crate::parser::CaptureFormat::Pcap => "pcap",
-            crate::parser::CaptureFormat::PcapNg => "pcapng",
-            crate::parser::CaptureFormat::Tsv => "tsv",
-        }
+        self.inner.format().as_str()
     }
 
     #[getter]
@@ -1379,21 +1357,17 @@ impl PyKitsune {
 
     #[getter]
     fn format(&self) -> &'static str {
-        match self.inner.feature_extractor().format() {
-            crate::parser::CaptureFormat::Pcap => "pcap",
-            crate::parser::CaptureFormat::PcapNg => "pcapng",
-            crate::parser::CaptureFormat::Tsv => "tsv",
-        }
+        self.inner.feature_extractor().format().as_str()
     }
 
     #[getter]
     fn mode(&self) -> &'static str {
-        mode_to_str(self.inner.feature_extractor().net_stat().mode())
+        self.inner.feature_extractor().net_stat().mode().as_str()
     }
 
     #[getter]
     fn phase(&self) -> &'static str {
-        phase_to_str(self.inner.anom_detector().phase())
+        self.inner.anom_detector().phase().as_str()
     }
 
     #[getter]
@@ -1424,6 +1398,11 @@ impl PyKitsune {
     #[getter]
     fn n_effective_ad_trained(&self) -> usize {
         self.inner.anom_detector().n_effective_ad_trained()
+    }
+
+    #[getter]
+    fn n_executed(&self) -> usize {
+        self.inner.anom_detector().n_executed()
     }
 
     #[getter]

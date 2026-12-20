@@ -955,6 +955,9 @@ fn test_cli_stdin_streaming_load_model_and_thresholds() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("format=pcap"), "stderr={stderr}");
+    assert!(stderr.contains("mode=paper115"), "stderr={stderr}");
+    assert!(stderr.contains("phase=feature_mapping"), "stderr={stderr}");
     assert!(stderr.contains("features=115"), "stderr={stderr}");
     assert!(stderr.contains("executed=29"), "stderr={stderr}");
     assert!(model_path.exists());

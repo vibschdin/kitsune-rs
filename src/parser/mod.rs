@@ -28,6 +28,16 @@ pub enum CaptureFormat {
 }
 
 impl CaptureFormat {
+    /// Canonical lowercase name of this capture format (`"pcap"`, `"pcapng"`, or `"tsv"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pcap => "pcap",
+            Self::PcapNg => "pcapng",
+            Self::Tsv => "tsv",
+        }
+    }
+
     /// Parses a capture format name (`"pcap"`, `"pcapng"`, or `"tsv"`).
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {

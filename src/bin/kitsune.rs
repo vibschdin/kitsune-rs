@@ -10,6 +10,7 @@ use kitsune_rs::{
 };
 #[cfg(feature = "serde")]
 use kitsune_rs::{KitNET, KitsuneSnapshot};
+use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
@@ -253,6 +254,59 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+fn write_normalized_sci<W: Write + ?Sized>(w: &mut W, raw: &str) -> io::Result<()> {
+    let Some((mantissa, exp)) = raw.split_once('e') else {
+        return w.write_all(raw.as_bytes());
+    };
+    let (sign, digits) = if let Some(rest) = exp.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = exp.strip_prefix('+') {
+        ("+", rest)
+    } else {
+        ("+", exp)
+    };
+    w.write_all(mantissa.as_bytes())?;
+    w.write_all(b"e")?;
+    w.write_all(sign.as_bytes())?;
+    if digits.len() == 1 {
+        w.write_all(b"0")?;
+    }
+    w.write_all(digits.as_bytes())
+}
+
+fn format_sci(val: f64, prec: usize) -> String {
+    let raw = format!("{val:.prec$e}");
+    let mut out = Vec::with_capacity(raw.len() + 2);
+    let _ = write_normalized_sci(&mut out, &raw);
+    String::from_utf8(out).unwrap_or(raw)
+}
+
+fn write_csv_f64<W: Write + ?Sized>(w: &mut W, val: f64, scratch: &mut String) -> io::Result<()> {
+    if !val.is_finite() {
+        return write!(w, "{val}");
+    }
+    if val == 0.0 {
+        return if val.is_sign_negative() {
+            w.write_all(b"-0.0")
+        } else {
+            w.write_all(b"0.0")
+        };
+    }
+    scratch.clear();
+    let abs = val.abs();
+    if (1e-4..1e16).contains(&abs) {
+        let _ = write!(scratch, "{val}");
+        w.write_all(scratch.as_bytes())?;
+        if !scratch.contains('.') {
+            w.write_all(b".0")?;
+        }
+        Ok(())
+    } else {
+        let _ = write!(scratch, "{val:e}");
+        write_normalized_sci(w, scratch)
+    }
 }
 
 struct RunOptions {
@@ -532,16 +586,16 @@ fn execute_pipeline<R: BufRead>(
     if !opts.quiet {
         let ad = kitsune.anom_detector();
         eprintln!(
-            "[kitsune] opened '{}' (format={:?}, mode={:?}, features={}, max_ae={}, fm_grace={}, ad_grace={}, cal_grace={}, phase={:?})",
+            "[kitsune] opened '{}' (format={}, mode={}, features={}, max_ae={}, fm_grace={}, ad_grace={}, cal_grace={}, phase={})",
             opts.input_label,
-            kitsune.feature_extractor().format(),
-            kitsune.feature_extractor().net_stat().mode(),
+            kitsune.feature_extractor().format().as_str(),
+            kitsune.feature_extractor().net_stat().mode().as_str(),
             kitsune.num_features(),
             ad.max_autoencoder_size(),
             ad.fm_grace_period(),
             ad.ad_grace_period(),
             ad.cal_grace_period(),
-            ad.phase(),
+            ad.phase().as_str(),
         );
     }
 
@@ -602,13 +656,15 @@ fn execute_pipeline<R: BufRead>(
 
             if triggered_fixed || triggered_beta || triggered_alpha {
                 alert_count += 1;
+                let mut stdout = io::stdout().lock();
                 match opts.alert_format {
                     AlertFormat::Text => {
                         let p_suffix = match p_val {
-                            Some(p) => format!(" p={p:.3e}"),
-                            None => String::new(),
+                            Some(p) if p.is_finite() => format!(" p={}", format_sci(p, 3)),
+                            _ => String::new(),
                         };
-                        println!(
+                        writeln!(
+                            stdout,
                             "[ALERT] pkt=#{idx} ts={:.6} {}:{} -> {}:{} len={} rmse={rmse:.6}{p_suffix}",
                             meta.timestamp,
                             meta.src_ip,
@@ -616,25 +672,37 @@ fn execute_pipeline<R: BufRead>(
                             meta.dst_ip,
                             meta.dst_proto,
                             meta.frame_len
-                        );
+                        )?;
                     }
                     AlertFormat::Jsonl => {
+                        let ts_field = if meta.timestamp.is_finite() {
+                            format!("{:.9}", meta.timestamp)
+                        } else {
+                            "null".to_string()
+                        };
+                        let rmse_field = if rmse.is_finite() {
+                            format!("{rmse:.10}")
+                        } else {
+                            "null".to_string()
+                        };
                         let p_field = match p_val {
-                            Some(p) if p.is_finite() => format!(",\"p_value\":{p:.6e}"),
+                            Some(p) if p.is_finite() => {
+                                format!(",\"p_value\":{}", format_sci(p, 6))
+                            }
                             _ => String::new(),
                         };
-                        println!(
-                            "{{\"event\":\"alert\",\"packet_index\":{idx},\"timestamp\":{:.9},\"src_ip\":\"{}\",\"src_proto\":\"{}\",\"dst_ip\":\"{}\",\"dst_proto\":\"{}\",\"frame_len\":{},\"rmse\":{rmse:.10}{p_field}}}",
-                            meta.timestamp,
+                        writeln!(
+                            stdout,
+                            "{{\"event\":\"alert\",\"packet_index\":{idx},\"timestamp\":{ts_field},\"src_ip\":\"{}\",\"src_proto\":\"{}\",\"dst_ip\":\"{}\",\"dst_proto\":\"{}\",\"frame_len\":{},\"rmse\":{rmse_field}{p_field}}}",
                             json_escape(&meta.src_ip),
                             json_escape(&meta.src_proto),
                             json_escape(&meta.dst_ip),
                             json_escape(&meta.dst_proto),
                             meta.frame_len
-                        );
+                        )?;
                     }
                 }
-                let _ = io::stdout().flush();
+                stdout.flush()?;
             }
         }
 
@@ -707,14 +775,15 @@ fn write_extracted_features<R: BufRead>(
     }
 
     let mut buf = vec![0.0; fe.num_features()];
+    let mut scratch = String::with_capacity(32);
     while fe.next_vector_into(&mut buf)? {
         for (i, &val) in buf.iter().enumerate() {
             if i > 0 {
-                write!(writer, ",")?;
+                writer.write_all(b",")?;
             }
-            write!(writer, "{val}")?;
+            write_csv_f64(&mut *writer, val, &mut scratch)?;
         }
-        writeln!(writer)?;
+        writer.write_all(b"\n")?;
     }
     writer.flush()?;
     Ok(())

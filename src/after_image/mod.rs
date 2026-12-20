@@ -32,6 +32,16 @@ pub enum AfterImageMode {
 }
 
 impl AfterImageMode {
+    /// Canonical lowercase name of this mode (`"compat"`, `"stable"`, or `"paper115"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compat => "compat",
+            Self::CompatStable => "stable",
+            Self::Paper115 => "paper115",
+        }
+    }
+
     /// Number of features extracted per decay window λ (`20` in Compat/CompatStable, `23` in Paper115).
     #[inline]
     pub const fn features_per_lambda(self) -> usize {
