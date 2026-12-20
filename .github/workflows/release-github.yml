@@ -6,11 +6,11 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing v* tag to publish as a GitHub Release (leave empty for a build-only dry run)"
+      publish:
+        description: "Publish GitHub Release when dispatched directly from a v* tag (leave false for build-only dry run)"
         required: false
-        default: ""
-        type: string
+        default: false
+        type: boolean
       allow_clobber:
         description: "Allow overwriting assets on an existing published (non-draft) GitHub Release"
         required: false
@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -33,7 +33,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       should_publish: ${{ steps.resolve.outputs.should_publish }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
@@ -43,25 +42,27 @@ jobs:
         id: resolve
         shell: bash
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish || false }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
             release_tag="${GITHUB_REF_NAME}"
-            checkout_ref="${GITHUB_REF}"
             should_publish="true"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            if [[ ! "${INPUT_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-              echo "::error::Input tag '${INPUT_TAG}' must look like vX.Y.Z"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH}" == "true" ]]; then
+            if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+              echo "::error::Publishing requires dispatching directly from a v* tag (Use workflow from -> Tags -> vX.Y.Z) so SLSA provenance matches the released commit (got '${GITHUB_REF}')"
               exit 1
             fi
-            release_tag="${INPUT_TAG}"
-            checkout_ref="refs/tags/${INPUT_TAG}"
+            release_tag="${GITHUB_REF_NAME}"
             should_publish="true"
           else
             release_tag=""
-            checkout_ref="${GITHUB_REF}"
             should_publish="false"
+          fi
+
+          if [[ "${should_publish}" == "true" && ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '${release_tag}' must look like vX.Y.Z"
+            exit 1
           fi
 
           prerelease="false"
@@ -70,7 +71,6 @@ jobs:
           fi
 
           {
-            echo "checkout_ref=${checkout_ref}"
             echo "release_tag=${release_tag}"
             echo "should_publish=${should_publish}"
             echo "prerelease=${prerelease}"
@@ -78,7 +78,7 @@ jobs:
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ steps.resolve.outputs.checkout_ref }}
+          persist-credentials: false
 
       - name: Verify Cargo.toml version
         id: version
@@ -125,7 +125,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.prepare.outputs.checkout_ref }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -133,6 +133,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.prepare.outputs.should_publish != 'true'
         with:
           key: ${{ matrix.target }}
 

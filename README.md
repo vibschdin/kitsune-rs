@@ -117,7 +117,7 @@ cargo add kitsune-rs --no-default-features --features serde
 
 ### Command-Line Tool
 
-Prebuilt zero-dependency native binaries for Linux (`x86_64` / `aarch64` static `musl`), macOS (`x86_64` / `aarch64`), and Windows (`x86_64` / `aarch64`) are available on [GitHub Releases](https://github.com/vibschdin/kitsune-rs/releases).
+Prebuilt zero-dependency native binaries for Linux (`x86_64` / `aarch64` static `musl`), macOS (`x86_64` / `aarch64`), and Windows (`x86_64` / `aarch64`) are available on [GitHub Releases](https://github.com/vibschdin/kitsune-rs/releases), complete with `SHA256SUMS.txt` and GitHub SLSA build provenance attestations (verifiable via `gh attestation verify <archive> --owner vibschdin`).
 
 ```bash
 # Install prebuilt native binary via cargo-binstall (no local compilation)
@@ -291,11 +291,12 @@ cargo bench
 # Build optimized CLI binary
 cargo build --release
 
-# Build Python extension in-place and run pytest + ruff using uv
+# Build Python extension in-place and run pytest + ruff + ty using uv
 uv sync --no-install-project
 uv run --no-sync maturin develop --release
 uv run --no-sync pytest
 uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
+uv run --no-sync ty check
 ```
 
 ---

@@ -117,7 +117,7 @@ cargo add kitsune-rs --no-default-features --features serde
 
 ### 命令行工具安装
 
-零依赖的预编译原生二进制（Linux `x86_64` / `aarch64` 静态 `musl`、macOS `x86_64` / `aarch64`、Windows `x86_64` / `aarch64`）可在 [GitHub Releases](https://github.com/vibschdin/kitsune-rs/releases) 直接下载。
+零依赖的预编译原生二进制（Linux `x86_64` / `aarch64` 静态 `musl`、macOS `x86_64` / `aarch64`、Windows `x86_64` / `aarch64`）可在 [GitHub Releases](https://github.com/vibschdin/kitsune-rs/releases) 直接下载，每个版本均附带 `SHA256SUMS.txt` 与 GitHub SLSA 构建来源证明（可通过 `gh attestation verify <archive> --owner vibschdin` 校验）。
 
 ```bash
 # 通过 cargo-binstall 直接安装预编译原生二进制（无需本地编译）
@@ -290,11 +290,12 @@ cargo bench
 # 编译优化后的 Release 命令行程序
 cargo build --release
 
-# 使用 uv 构建 Python 扩展并运行 pytest 与 ruff 检查
+# 使用 uv 构建 Python 扩展并运行 pytest、ruff 与 ty 检查
 uv sync --no-install-project
 uv run --no-sync maturin develop --release
 uv run --no-sync pytest
 uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
+uv run --no-sync ty check
 ```
 
 ---
