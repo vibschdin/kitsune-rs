@@ -45,7 +45,8 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v10.4.2
@@ -58,9 +59,11 @@ jobs:
           manylinux: auto
       - name: Smoke test manylinux wheel
         shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
         run: |
           set -euo pipefail
-          uv venv .smoke-venv --python python
+          uv venv .smoke-venv --python "${PYTHON_PATH}"
           uv pip install --python .smoke-venv --only-binary=:all: dist/*.whl
           .smoke-venv/bin/kitsune --version
           .smoke-venv/bin/python - <<'PY'
@@ -145,7 +148,8 @@ jobs:
             python_arch: arm64
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           architecture: ${{ matrix.platform.python_arch }}
@@ -158,14 +162,18 @@ jobs:
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Smoke test Windows wheel
         shell: pwsh
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
         run: |
           $ErrorActionPreference = "Stop"
           $wheels = @(Get-Item dist\*.whl)
           if ($wheels.Count -ne 1) {
             throw "Expected exactly 1 wheel in dist/, found $($wheels.Count)"
           }
-          uv venv .smoke-venv --python python
+          uv venv .smoke-venv --python $env:PYTHON_PATH
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv pip install --python .smoke-venv --only-binary=:all: $wheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .smoke-venv\Scripts\kitsune.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           @'
@@ -201,7 +209,8 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v10.4.2
@@ -213,9 +222,11 @@ jobs:
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Smoke test macOS wheel
         shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
         run: |
           set -euo pipefail
-          uv venv .smoke-venv --python python
+          uv venv .smoke-venv --python "${PYTHON_PATH}"
           uv pip install --python .smoke-venv --only-binary=:all: dist/*.whl
           .smoke-venv/bin/kitsune --version
           .smoke-venv/bin/python - <<'PY'
@@ -262,7 +273,8 @@ jobs:
           pattern: wheels-*
           path: dist
           merge-multiple: true
-      - uses: actions/setup-python@v5
+      - id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v10.4.2
@@ -280,9 +292,11 @@ jobs:
           uvx twine check --strict dist/*
       - name: Smoke test sdist build and import
         shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
         run: |
           set -euo pipefail
-          uv venv .sdist-venv --python python
+          uv venv .sdist-venv --python "${PYTHON_PATH}"
           uv pip install --python .sdist-venv --only-binary=numpy dist/*.tar.gz
           .sdist-venv/bin/kitsune --version
           .sdist-venv/bin/python - <<'PY'

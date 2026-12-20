@@ -21,7 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v10.4.2
@@ -34,8 +35,12 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --all-targets --features cli,serde,python -- -D warnings
       - name: Check Python lint and formatting
+        shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
         run: |
-          uv sync --locked --no-install-project --only-dev --python python
+          set -euo pipefail
+          uv sync --locked --no-install-project --only-dev --python "${PYTHON_PATH}"
           uv run --no-sync ruff check .
           uv run --no-sync ruff format --check .
       - name: Build Rustdoc
@@ -110,7 +115,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - id: setup-python
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - uses: astral-sh/setup-uv@v10.4.2
@@ -127,9 +133,12 @@ jobs:
         shell: bash
         run: chmod +x target/debug/kitsune
       - name: Install built wheel and run pytest
+        shell: bash
         env:
           KITSUNE_REQUIRE_CLI_PARITY: "1"
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
         run: |
-          uv sync --locked --no-install-project --python python
+          set -euo pipefail
+          uv sync --locked --no-install-project --python "${PYTHON_PATH}"
           uv pip install --python .venv --no-deps --no-index --find-links dist kitsune-rs
           uv run --no-sync pytest tests/test_python.py -v
