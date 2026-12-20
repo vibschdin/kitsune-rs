@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -54,8 +61,47 @@ jobs:
       - name: Run tests (minimal no-default-features)
         run: cargo test --locked --no-default-features
 
+  build-python-wheels:
+    name: Build Python Wheel & CLI (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cli_bin: target/debug/kitsune
+          - os: macos-latest
+            cli_bin: target/debug/kitsune
+          - os: windows-latest
+            cli_bin: target/debug/kitsune.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build abi3 wheel with maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --locked --out dist -i python
+      - name: Build native kitsune CLI for parity tests
+        run: cargo build --locked --bin kitsune
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-wheel-${{ matrix.os }}
+          path: dist/*.whl
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-cli-${{ matrix.os }}
+          path: ${{ matrix.cli_bin }}
+          retention-days: 1
+
   python-tests:
     name: Python Bindings (${{ matrix.os }}, py${{ matrix.python }})
+    needs: [build-python-wheels]
     strategy:
       fail-fast: false
       matrix:
@@ -68,14 +114,21 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - uses: astral-sh/setup-uv@v10.4.2
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build wheel with maturin
-        uses: PyO3/maturin-action@v1
+      - uses: actions/download-artifact@v4
         with:
-          command: build
-          args: --release --locked --out dist -i python
+          name: ci-wheel-${{ matrix.os }}
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-cli-${{ matrix.os }}
+          path: target/debug
+      - name: Restore CLI executable bit (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: chmod +x target/debug/kitsune
       - name: Install built wheel and run pytest
+        env:
+          KITSUNE_REQUIRE_CLI_PARITY: "1"
         run: |
           uv sync --locked --no-install-project --python python
           uv pip install --python .venv --no-deps --no-index --find-links dist kitsune-rs

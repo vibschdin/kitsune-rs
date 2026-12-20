@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 import sys
 from pathlib import Path
@@ -696,23 +697,34 @@ def test_rust_and_python_cli_exact_parity(
 
     # 4. Byte-for-byte parity against native Rust `kitsune` binary when present
     repo_root = Path(__file__).resolve().parent.parent
-    rust_bin = next(
+    bin_name = "kitsune.exe" if os.name == "nt" else "kitsune"
+    env_bin = os.environ.get("KITSUNE_CLI_BIN")
+    candidates: list[Path] = []
+    if env_bin:
+        candidates.append(Path(env_bin))
+    candidates.extend(
         (
-            cand
-            for cand in (
-                repo_root / "target" / "release" / "kitsune",
-                repo_root / "target" / "debug" / "kitsune",
-            )
-            if cand.is_file()
-        ),
-        None,
+            repo_root / "target" / "release" / bin_name,
+            repo_root / "target" / "debug" / bin_name,
+        )
     )
+    rust_bin = next((cand for cand in candidates if cand.is_file()), None)
     if rust_bin is None:
+        if os.environ.get("KITSUNE_REQUIRE_CLI_PARITY") == "1":
+            checked = [str(c) for c in candidates]
+            pytest.fail(
+                "Native Rust kitsune binary not found while "
+                f"KITSUNE_REQUIRE_CLI_PARITY=1 (checked: {checked})"
+            )
         return
 
     # Version string parity
     rs_ver = subprocess.run(
-        [str(rust_bin), "-V"], capture_output=True, text=True, check=True
+        [str(rust_bin), "-V"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
     )
     assert rs_ver.stdout.strip() == f"kitsune {kitsune_rs.__version__}"
 
@@ -735,6 +747,7 @@ def test_rust_and_python_cli_exact_parity(
         [str(rust_bin), *common_args, "--output", str(rs_csv)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     rc_py = cli_main([*common_args, "--output", str(py_csv)])
@@ -754,6 +767,7 @@ def test_rust_and_python_cli_exact_parity(
         [str(rust_bin), *common_args, "--alert-format", "json"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     rc_py_j = cli_main([*common_args, "--alert-format", "json"])
@@ -774,6 +788,7 @@ def test_rust_and_python_cli_exact_parity(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     rc_py_e = cli_main(["extract", str(pcap_path), "--mode", "paper", "--limit", "5"])
