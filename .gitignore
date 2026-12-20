@@ -1,6 +1,5 @@
 # Rust / Cargo
 /target/
-Cargo.lock
 
 # Python / Maturin / pytest
 __pycache__/
@@ -17,7 +16,6 @@ wheels/
 .eggs/
 .venv/
 venv/
-uv.lock
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
