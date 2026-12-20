@@ -67,6 +67,14 @@ numpy = { version = "0.30", optional = true }
 lto = "thin"
 codegen-units = 1
 opt-level = 3
+strip = "symbols"
+
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 2
+strip = "none"
 
 [package.metadata.docs.rs]
 features = ["cli", "serde"]

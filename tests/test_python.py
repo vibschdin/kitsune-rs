@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
+import importlib.metadata
 import os
 import struct
 import sys
+import tomllib
 from pathlib import Path
 
 import kitsune_rs
@@ -66,7 +69,11 @@ def _make_synthetic_pcap(path: Path, n_benign: int = 120, n_attack: int = 20) ->
 
 
 def test_version_and_legacy_aliases() -> None:
-    assert kitsune_rs.__version__ == "0.1.0"
+    repo_root = Path(__file__).resolve().parent.parent
+    with open(repo_root / "Cargo.toml", "rb") as f:
+        cargo_version = tomllib.load(f)["package"]["version"]
+    assert kitsune_rs.__version__ == cargo_version
+    assert importlib.metadata.version("kitsune-rs") == cargo_version
     assert FE is FeatureExtractor
     assert netStat is NetStat
     assert dA is DenoisingAutoencoder
@@ -88,6 +95,37 @@ def test_version_and_legacy_aliases() -> None:
         DenoisingAutoencoder(n_visible=4, hidden_ratio=float("inf"))
     with pytest.raises(ValueError):
         DenoisingAutoencoder(n_visible=4, lr=0.0)
+
+
+def test_pyi_stub_matches_extension_exports() -> None:
+    import kitsune_rs._kitsune_rs as ext
+
+    stub_path = (
+        Path(__file__).resolve().parent.parent
+        / "python"
+        / "kitsune_rs"
+        / "_kitsune_rs.pyi"
+    )
+    tree = ast.parse(stub_path.read_text(encoding="utf-8"))
+    stub_classes = {
+        node.name: {
+            item.name for item in node.body if isinstance(item, ast.FunctionDef)
+        }
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+    }
+
+    runtime_public = {
+        name for name in dir(ext) if not name.startswith("_") or name == "__version__"
+    }
+    stub_top = set(stub_classes) | {"__version__"}
+    assert runtime_public == stub_top
+
+    for cls_name, stub_members in stub_classes.items():
+        cls = getattr(ext, cls_name)
+        runtime_members = {name for name in dir(cls) if not name.startswith("_")}
+        stub_public = {name for name in stub_members if not name.startswith("_")}
+        assert runtime_members == stub_public, f"Stub mismatch for {cls_name}"
 
 
 def test_kitsune_drop_in_and_batch_api(tmp_path: Path) -> None:

@@ -24,6 +24,7 @@ venv/
 *.pcap
 *.pcapng
 *.tsv
+!.github/scripts/smoke_sample.tsv
 *.csv
 
 # OS / IDE

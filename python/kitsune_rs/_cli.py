@@ -438,7 +438,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                             triggered = True
                         if args.beta is not None and k.is_anomaly_phi(rmse, args.beta):
                             triggered = True
-                        p_val = None
+                        p_val: float | None = None
                         if args.alpha is not None:
                             p_val = k.anomaly_p_value(rmse)
                             if p_val is not None and p_val <= args.alpha:

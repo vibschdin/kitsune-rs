@@ -11,6 +11,11 @@ on:
         required: false
         default: ""
         type: string
+      allow_clobber:
+        description: "Allow overwriting assets on an existing published (non-draft) GitHub Release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -21,12 +26,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_RELEASE_STRIP: symbols
 
 jobs:
   prepare:
     name: Resolve Release Target
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
@@ -71,7 +76,7 @@ jobs:
             echo "prerelease=${prerelease}"
           } >> "${GITHUB_OUTPUT}"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ steps.resolve.outputs.checkout_ref }}
 
@@ -107,27 +112,33 @@ jobs:
             os: ubuntu-26.04-arm
           - target: x86_64-apple-darwin
             os: macos-26-intel
+            macosx_deployment_target: "10.15"
           - target: aarch64-apple-darwin
             os: macos-latest
+            macosx_deployment_target: "11.0"
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
       - name: Build native kitsune CLI
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
         run: cargo build --release --locked --bin kitsune --target ${{ matrix.target }}
 
       - name: Smoke test binary (Unix)
@@ -138,6 +149,10 @@ jobs:
           bin="target/${{ matrix.target }}/release/kitsune"
           "$bin" --version
           "$bin" --help > /dev/null
+          "$bin" run .github/scripts/smoke_sample.tsv --fm-grace 2 --ad-grace 4 --max-ae 4 -o smoke.csv
+          line_count=$(wc -l < smoke.csv | tr -d ' ')
+          test "${line_count}" -eq 9
+          rm -f smoke.csv
           if [[ "${{ matrix.target }}" == *"-linux-musl" ]]; then
             file "$bin"
             file "$bin" | grep -qi 'static'
@@ -147,11 +162,19 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $bin = "target/${{ matrix.target }}/release/kitsune.exe"
           & $bin --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $bin --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin run .github/scripts/smoke_sample.tsv --fm-grace 2 --ad-grace 4 --max-ae 4 -o smoke.csv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lines = @(Get-Content smoke.csv)
+          if ($lines.Count -ne 9) {
+            throw "Expected 9 CSV lines from CLI smoke test, got $($lines.Count)"
+          }
+          Remove-Item -Force smoke.csv
 
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
@@ -173,6 +196,7 @@ jobs:
         env:
           VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
         run: |
+          $ErrorActionPreference = "Stop"
           $name = "kitsune-rs-$env:VERSION_TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/kitsune.exe" "dist/$name/"
@@ -180,19 +204,20 @@ jobs:
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           Remove-Item -Recurse -Force "dist/$name"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cli-${{ matrix.target }}
           path: dist/*
+          retention-days: 1
+          if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
+  verify-bundle:
+    name: Verify Release Bundle & Checksums
     needs: [prepare, build]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: cli-*
           path: dist
@@ -200,36 +225,77 @@ jobs:
 
       - name: Verify archives and generate SHA256SUMS
         shell: bash
+        env:
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
         run: |
           set -euo pipefail
           cd dist
           ls -lh
-          tar_count=$(ls -1 kitsune-rs-*.tar.gz | wc -l)
-          zip_count=$(ls -1 kitsune-rs-*.zip | wc -l)
-          echo "Found ${tar_count} tar.gz archives and ${zip_count} zip archives"
-          test "${tar_count}" -eq 4
-          test "${zip_count}" -eq 2
-          sha256sum kitsune-rs-*.tar.gz kitsune-rs-*.zip > SHA256SUMS.txt
+          expected=(
+            "kitsune-rs-${VERSION_TAG}-x86_64-unknown-linux-musl.tar.gz"
+            "kitsune-rs-${VERSION_TAG}-aarch64-unknown-linux-musl.tar.gz"
+            "kitsune-rs-${VERSION_TAG}-x86_64-apple-darwin.tar.gz"
+            "kitsune-rs-${VERSION_TAG}-aarch64-apple-darwin.tar.gz"
+            "kitsune-rs-${VERSION_TAG}-x86_64-pc-windows-msvc.zip"
+            "kitsune-rs-${VERSION_TAG}-aarch64-pc-windows-msvc.zip"
+          )
+          for file in "${expected[@]}"; do
+            if [[ ! -f "${file}" ]]; then
+              echo "::error::Missing expected release archive: ${file}"
+              exit 1
+            fi
+          done
+          total_count=$(ls -1 | wc -l)
+          test "${total_count}" -eq "${#expected[@]}"
+          sha256sum "${expected[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Upload dry-run release bundle
-        if: needs.prepare.outputs.should_publish != 'true'
-        uses: actions/upload-artifact@v4
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-bundle-dry-run
+          name: release-bundle
           path: dist/*
+          retention-days: 14
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, verify-bundle]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: github-release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
 
       - name: Create or update GitHub Release
-        if: needs.prepare.outputs.should_publish == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.release_tag }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          ALLOW_CLOBBER: ${{ inputs.allow_clobber || false }}
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
+            is_draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft)
+            if [[ "${is_draft}" != "true" && "${ALLOW_CLOBBER}" != "true" ]]; then
+              echo "::error::Published release '${TAG}' already exists. Re-run with allow_clobber=true to overwrite assets."
+              exit 1
+            fi
             gh release upload "${TAG}" dist/* --clobber
           else
             args=(
