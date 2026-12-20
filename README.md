@@ -118,7 +118,12 @@ cargo add kitsune-rs --no-default-features --features serde
 
 ### Command-Line Tool
 
+Prebuilt zero-dependency native binaries for Linux (`x86_64` / `aarch64` static `musl`), macOS (`x86_64` / `aarch64`), and Windows (`x86_64` / `aarch64`) are available on [GitHub Releases](https://github.com/vibschdin/kitsune-rs/releases).
+
 ```bash
+# Install prebuilt native binary via cargo-binstall (no local compilation)
+cargo binstall kitsune-rs
+
 # Run ephemerally with uvx (prebuilt wheel, no Rust toolchain required)
 uvx --from kitsune-rs kitsune run mirai.pcap
 

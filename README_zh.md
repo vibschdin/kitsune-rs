@@ -118,7 +118,12 @@ cargo add kitsune-rs --no-default-features --features serde
 
 ### 命令行工具安装
 
+零依赖的预编译原生二进制（Linux `x86_64` / `aarch64` 静态 `musl`、macOS `x86_64` / `aarch64`、Windows `x86_64` / `aarch64`）可在 [GitHub Releases](https://github.com/vibschdin/kitsune-rs/releases) 直接下载。
+
 ```bash
+# 通过 cargo-binstall 直接安装预编译原生二进制（无需本地编译）
+cargo binstall kitsune-rs
+
 # 通过 uvx 免安装临时运行（预编译 wheel，无需 Rust 工具链）
 uvx --from kitsune-rs kitsune run mirai.pcap
 

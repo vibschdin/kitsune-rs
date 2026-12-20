@@ -1,0 +1,242 @@
+name: Release to GitHub
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing v* tag to publish as a GitHub Release (leave empty for a build-only dry run)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  prepare:
+    name: Resolve Release Target
+    runs-on: ubuntu-latest
+    outputs:
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      version_tag: ${{ steps.version.outputs.version_tag }}
+    steps:
+      - name: Resolve ref and publish mode
+        id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+            checkout_ref="${GITHUB_REF}"
+            should_publish="true"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            if [[ ! "${INPUT_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Input tag '${INPUT_TAG}' must look like vX.Y.Z"
+              exit 1
+            fi
+            release_tag="${INPUT_TAG}"
+            checkout_ref="refs/tags/${INPUT_TAG}"
+            should_publish="true"
+          else
+            release_tag=""
+            checkout_ref="${GITHUB_REF}"
+            should_publish="false"
+          fi
+
+          prerelease="false"
+          if [[ "${release_tag}" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          {
+            echo "checkout_ref=${checkout_ref}"
+            echo "release_tag=${release_tag}"
+            echo "should_publish=${should_publish}"
+            echo "prerelease=${prerelease}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.checkout_ref }}
+
+      - name: Verify Cargo.toml version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          SHOULD_PUBLISH: ${{ steps.resolve.outputs.should_publish }}
+        run: |
+          set -euo pipefail
+          crate_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version_tag="v${crate_version}"
+          echo "Detected Cargo.toml version: ${version_tag}"
+
+          if [[ "${SHOULD_PUBLISH}" == "true" && "${version_tag}" != "${RELEASE_TAG}" ]]; then
+            echo "::error::Tag '${RELEASE_TAG}' does not match Cargo.toml version '${version_tag}'"
+            exit 1
+          fi
+
+          echo "version_tag=${version_tag}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build CLI (${{ matrix.target }})
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-26.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build native kitsune CLI
+        run: cargo build --release --locked --bin kitsune --target ${{ matrix.target }}
+
+      - name: Smoke test binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/kitsune"
+          "$bin" --version
+          "$bin" --help > /dev/null
+          if [[ "${{ matrix.target }}" == *"-linux-musl" ]]; then
+            file "$bin"
+            file "$bin" | grep -qi 'static'
+          fi
+
+      - name: Smoke test binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/kitsune.exe"
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          name="kitsune-rs-${VERSION_TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "target/${{ matrix.target }}/release/kitsune" "dist/${name}/"
+          cp LICENSE README.md README_zh.md "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          rm -rf "dist/${name}"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
+        run: |
+          $name = "kitsune-rs-$env:VERSION_TAG-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/kitsune.exe" "dist/$name/"
+          Copy-Item LICENSE, README.md, README_zh.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          Remove-Item -Recurse -Force "dist/$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archives and generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          tar_count=$(ls -1 kitsune-rs-*.tar.gz | wc -l)
+          zip_count=$(ls -1 kitsune-rs-*.zip | wc -l)
+          echo "Found ${tar_count} tar.gz archives and ${zip_count} zip archives"
+          test "${tar_count}" -eq 4
+          test "${zip_count}" -eq 2
+          sha256sum kitsune-rs-*.tar.gz kitsune-rs-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload dry-run release bundle
+        if: needs.prepare.outputs.should_publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-dry-run
+          path: dist/*
+
+      - name: Create or update GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            args=(
+              "${TAG}"
+              dist/*
+              --verify-tag
+              --title "${TAG}"
+              --generate-notes
+            )
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
+          fi
