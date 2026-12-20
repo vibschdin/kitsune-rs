@@ -10,7 +10,26 @@ permissions:
   contents: read
 
 jobs:
+  verify-version:
+    name: Verify Tag & Cargo.toml Version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Cargo.toml version
+        shell: bash
+        run: |
+          set -euo pipefail
+          crate_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version_tag="v${crate_version}"
+          echo "Detected Cargo.toml version: ${version_tag}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* && "${version_tag}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "::error::Tag '${GITHUB_REF_NAME}' does not match Cargo.toml version '${version_tag}'"
+            exit 1
+          fi
+
   linux:
+    needs: [verify-version]
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
@@ -38,6 +57,7 @@ jobs:
           path: dist
 
   musllinux:
+    needs: [verify-version]
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
@@ -65,6 +85,7 @@ jobs:
           path: dist
 
   windows:
+    needs: [verify-version]
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
@@ -94,6 +115,7 @@ jobs:
           path: dist
 
   macos:
+    needs: [verify-version]
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
@@ -120,6 +142,7 @@ jobs:
           path: dist
 
   sdist:
+    needs: [verify-version]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

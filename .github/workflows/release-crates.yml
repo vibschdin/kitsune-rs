@@ -15,6 +15,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify Cargo.toml version
+        shell: bash
+        run: |
+          set -euo pipefail
+          crate_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version_tag="v${crate_version}"
+          echo "Detected Cargo.toml version: ${version_tag}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* && "${version_tag}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "::error::Tag '${GITHUB_REF_NAME}' does not match Cargo.toml version '${version_tag}'"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run full test suite
