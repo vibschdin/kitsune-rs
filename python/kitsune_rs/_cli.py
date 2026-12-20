@@ -19,13 +19,7 @@ _VALID_MODES = frozenset(
         "compat",
         "legacy",
         "kitsune-py",
-        "stable",
-        "compat_stable",
-        "compat-stable",
         "paper",
-        "paper115",
-        "paper_115",
-        "paper-115",
         "strict",
     }
 )
@@ -75,10 +69,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument(
         "--mode",
         default="compat",
-        help=(
-            "AfterImage feature mode: compat (100-dim), stable (100-dim), "
-            "or paper115 (115-dim)"
-        ),
+        help="AfterImage feature mode: compat (100-dim) or paper (115-dim)",
     )
     run_p.add_argument(
         "-o", "--output", help="Optional CSV output path for per-packet RMSE scores"
@@ -244,10 +235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ext_p.add_argument(
         "--mode",
         default="compat",
-        help=(
-            "AfterImage feature mode: compat (100-dim), stable (100-dim), "
-            "or paper115 (115-dim)"
-        ),
+        help="AfterImage feature mode: compat (100-dim) or paper (115-dim)",
     )
     ext_p.add_argument(
         "--lambdas",
@@ -310,8 +298,7 @@ def _parse_alert_format(raw: str) -> str:
 def _validate_mode(raw: str) -> None:
     if raw.strip().lower() not in _VALID_MODES:
         raise ValueError(
-            f"Invalid AfterImage mode '{raw}' "
-            "(expected 'compat', 'stable', or 'paper115')"
+            f"Invalid AfterImage mode '{raw}' (expected 'compat' or 'paper')"
         )
 
 

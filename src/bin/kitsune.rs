@@ -38,7 +38,7 @@ struct RunArgs {
     #[arg(long)]
     format: Option<String>,
 
-    /// AfterImage feature mode: compat (100-dim Kitsune-py), stable (100-dim clamped pcc), or paper115 (115-dim NDSS'18)
+    /// AfterImage feature mode: compat (100-dim Kitsune-py) or paper (115-dim NDSS'18)
     #[arg(long, default_value = "compat")]
     mode: String,
 
@@ -169,7 +169,7 @@ enum Commands {
         #[arg(long)]
         format: Option<String>,
 
-        /// AfterImage feature mode: compat (100-dim), stable (100-dim), or paper115 (115-dim)
+        /// AfterImage feature mode: compat (100-dim) or paper (115-dim)
         #[arg(long, default_value = "compat")]
         mode: String,
 

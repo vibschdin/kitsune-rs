@@ -299,13 +299,17 @@ def test_eviction_modes_thresholds_and_pretrained_model(tmp_path: Path) -> None:
     removed = db.clean_old_records(1e-3, 1000.0)
     assert removed == len(db) or len(db) == 0
 
-    # 2. Paper115 (115 features) & CompatStable (100 features)
+    # 2. Paper (115 features) and rejection of removed mode names
     ns_paper = NetStat(
-        mode="paper115", cleanup_interval=5, cutoff_weight=1e-3, evict_on_full=True
+        mode="paper", cleanup_interval=5, cutoff_weight=1e-3, evict_on_full=True
     )
     assert ns_paper.num_features == 115
-    assert ns_paper.mode == "paper115"
+    assert ns_paper.mode == "paper"
     assert len(ns_paper.get_net_stat_headers()) == 115
+    with pytest.raises(ValueError):
+        NetStat(mode="stable")
+    with pytest.raises(ValueError):
+        NetStat(mode="paper115")
     vec = ns_paper.update_get_stats(
         0,
         "00:11:22:33:44:55",
@@ -346,26 +350,26 @@ def test_eviction_modes_thresholds_and_pretrained_model(tmp_path: Path) -> None:
         max_autoencoder_size=10,
         fm_grace_period=20,
         ad_grace_period=50,
-        mode="stable",
+        mode="compat",
         host_limit=64,
         cleanup_interval=25,
         evict_on_full=True,
     )
-    assert k_train.mode == "stable"
+    assert k_train.mode == "compat"
     scores = k_train.process_all()
     assert len(scores) == 110
     assert k_train.max_train_rmse > 0.0
     trained_model = k_train.anom_detector
     assert trained_model.threshold_for_alpha(0.01) is not None
 
-    k_score = Kitsune(pcap_path, mode="stable", model=trained_model)
+    k_score = Kitsune(pcap_path, mode="compat", model=trained_model)
     assert k_score.phase == "executing"
     first_score = k_score.proc_next_packet()
     assert first_score > 0.0
 
-    # Dimension mismatch (100-dim model with 115-dim paper115 mode) raises ValueError
+    # Dimension mismatch (100-dim model with 115-dim paper mode) raises ValueError
     with pytest.raises(ValueError):
-        Kitsune(pcap_path, mode="paper115", model=trained_model)
+        Kitsune(pcap_path, mode="paper", model=trained_model)
 
     # Python CLI --load-model, --mode, --beta, --alpha
     from kitsune_rs._cli import main as cli_main
@@ -378,7 +382,7 @@ def test_eviction_modes_thresholds_and_pretrained_model(tmp_path: Path) -> None:
             "run",
             str(pcap_path),
             "--mode",
-            "stable",
+            "compat",
             "--load-model",
             str(model_path),
             "--beta",
@@ -402,10 +406,10 @@ def test_calibration_phase_contamination_guard_and_channel_limit(
 ) -> None:
     from kitsune_rs._cli import main as cli_main
 
-    # 1. Paper115 scales HH channel_limit to host_limit^2
+    # 1. Paper scales HH channel_limit to host_limit^2
     ns_compat = NetStat(host_limit=16, mode="compat")
     assert ns_compat.channel_limit == 16
-    ns_paper = NetStat(host_limit=16, mode="paper115")
+    ns_paper = NetStat(host_limit=16, mode="paper")
     assert ns_paper.channel_limit == 256
 
     # 2. Calibration phase (`cal_grace_period`) and contamination guard
@@ -521,7 +525,7 @@ def test_hard_max_entries_nan_guards_direct_thresholds_and_warm_state(
     assert kn.n_effective_ad_trained == 101
 
     # 4. Hard max_entries bound on NetStat + JSON persistence
-    ns = NetStat(mode="paper115", max_entries=100, evict_on_full=True)
+    ns = NetStat(mode="paper", max_entries=100, evict_on_full=True)
     assert ns.max_entries == 100
     for i in range(400):
         ns.update_get_stats(
@@ -549,7 +553,7 @@ def test_hard_max_entries_nan_guards_direct_thresholds_and_warm_state(
         max_autoencoder_size=10,
         fm_grace_period=15,
         ad_grace_period=35,
-        mode="paper115",
+        mode="paper",
         max_entries=200,
         evict_on_full=True,
     )
@@ -579,7 +583,7 @@ def test_hard_max_entries_nan_guards_direct_thresholds_and_warm_state(
             "run",
             str(pcap_path),
             "--mode",
-            "paper115",
+            "paper",
             "--lambdas",
             "5,1,0.1",
             "--seed",
@@ -764,7 +768,7 @@ def test_rust_and_python_cli_exact_parity(
             "extract",
             str(pcap_path),
             "--mode",
-            "paper115",
+            "paper",
             "--limit",
             "5",
         ],
@@ -772,9 +776,7 @@ def test_rust_and_python_cli_exact_parity(
         text=True,
         check=True,
     )
-    rc_py_e = cli_main(
-        ["extract", str(pcap_path), "--mode", "paper115", "--limit", "5"]
-    )
+    rc_py_e = cli_main(["extract", str(pcap_path), "--mode", "paper", "--limit", "5"])
     assert rc_py_e == 0
     py_ext = capsys.readouterr().out
     assert rs_ext.stdout == py_ext

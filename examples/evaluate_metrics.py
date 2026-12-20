@@ -120,8 +120,8 @@ def main() -> None:
     parser.add_argument("input", type=Path, help="Input .pcap, .pcapng, or .tsv file")
     parser.add_argument(
         "--modes",
-        default="compat,stable,paper115",
-        help="Comma-separated modes to evaluate (default: compat,stable,paper115)",
+        default="compat,paper",
+        help="Comma-separated modes to evaluate (default: compat,paper)",
     )
     parser.add_argument("--limit", type=int, default=None, help="Optional packet limit")
     parser.add_argument(

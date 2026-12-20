@@ -244,7 +244,7 @@ impl<R: BufRead> PacketSource<R> {
 /// Streaming packet feature extractor (`FE` in `FeatureExtractor.py`).
 ///
 /// Combines a streaming [`PacketSource`] with an AfterImage [`NetStat`] engine to yield
-/// `100`-dimensional (`Compat` / `CompatStable`) or `115`-dimensional (`Paper115`)
+/// `100`-dimensional (`Compat`) or `115`-dimensional (`Paper`)
 /// incremental network statistics vectors one packet at a time.
 pub struct FeatureExtractor<R: BufRead = BufReader<File>> {
     source: PacketSource<R>,
@@ -325,8 +325,8 @@ impl<R: BufRead> FeatureExtractor<R> {
         self.source.format()
     }
 
-    /// Number of features produced per packet (`100` in `Compat` / `CompatStable`,
-    /// `115` in `Paper115` for the default 5 decay windows).
+    /// Number of features produced per packet (`100` in `Compat`,
+    /// `115` in `Paper` for the default 5 decay windows).
     #[inline]
     pub fn num_features(&self) -> usize {
         self.nstat.num_features()

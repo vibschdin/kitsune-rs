@@ -11,7 +11,7 @@ __version__: str
 
 ArrayLike1D: TypeAlias = NDArray[np.float64] | Sequence[float]
 PathLike: TypeAlias = str | os.PathLike[str]
-FeatureModeStr: TypeAlias = Literal["compat", "stable", "paper115"]
+FeatureModeStr: TypeAlias = Literal["compat", "paper"]
 CaptureFormatStr: TypeAlias = Literal["pcap", "pcapng", "tsv"]
 
 class DenoisingAutoencoder:

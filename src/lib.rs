@@ -13,9 +13,9 @@
 //!    `.pcap`, `.pcapng`, and Wireshark `.tsv` files (Ethernet, VLAN, Linux SLL v1/v2,
 //!    Raw IP, Loopback, IPv4/IPv6, TCP/UDP/ARP/ICMP including embedded ICMP error headers).
 //! 2. **AfterImage ([`after_image`])**: Damped incremental stream statistics engine
-//!    ([`IncStatDB`] and [`NetStat`]) extracting `100` ([`AfterImageMode::Compat`] /
-//!    [`AfterImageMode::CompatStable`]) or `115` ([`AfterImageMode::Paper115`]) temporal/spatial
-//!    channel features per packet (`O(1)` per active channel in [`AfterImageMode::Paper115`]).
+//!    ([`IncStatDB`] and [`NetStat`]) extracting `100` ([`AfterImageMode::Compat`]) or
+//!    `115` ([`AfterImageMode::Paper`]) temporal/spatial channel features per packet
+//!    (`O(1)` per active channel in [`AfterImageMode::Paper`]).
 //! 3. **KitNET ([`kitnet`])**: Online incremental correlation feature clustering ([`CorClust`])
 //!    paired with a two-layer ensemble of tied-weight denoising autoencoders
 //!    ([`DenoisingAutoencoder`]) emitting Root Mean Squared Error (RMSE) anomaly scores,
@@ -197,8 +197,8 @@ impl KitsuneConfig {
                 let mi_cap = h.saturating_mul(10).max(1);
                 let jit_cap = h.saturating_mul(4).min(h_sq).max(1);
                 let hh_cap = match self.feature_mode {
-                    AfterImageMode::Paper115 => jit_cap.max(2),
-                    AfterImageMode::Compat | AfterImageMode::CompatStable => h.max(2),
+                    AfterImageMode::Paper => jit_cap.max(2),
+                    AfterImageMode::Compat => h.max(2),
                 };
                 let hp_cap = h.saturating_mul(16).max(2);
                 nstat.set_table_limits(mi_cap, h.max(1), hh_cap, jit_cap, hp_cap);
@@ -509,8 +509,8 @@ impl<R: BufRead> Kitsune<R> {
         self.fe.packets_processed()
     }
 
-    /// Dimensionality of the AfterImage feature vector (`100` in `Compat` / `CompatStable`,
-    /// `115` in `Paper115` for the default 5 decay windows).
+    /// Dimensionality of the AfterImage feature vector (`100` in `Compat`,
+    /// `115` in `Paper` for the default 5 decay windows).
     #[inline]
     pub fn num_features(&self) -> usize {
         self.fe.num_features()

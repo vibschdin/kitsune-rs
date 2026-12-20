@@ -709,13 +709,26 @@ fn test_afterimage_eviction_and_dos_memory_bound() {
 }
 
 #[test]
-fn test_afterimage_modes_stable_and_paper115() {
-    // 1. CompatStable keeps 100 features and clamps pcc to [-1, 1] without explosion on constant streams
-    let mut ns_stable = NetStat::default().with_mode(AfterImageMode::CompatStable);
-    assert_eq!(ns_stable.num_features(), 100);
+fn test_afterimage_paper_mode() {
+    // 1. Parse accepts compat/paper and rejects removed stable/paper115 names
+    assert_eq!(
+        AfterImageMode::parse("compat").unwrap(),
+        AfterImageMode::Compat
+    );
+    assert_eq!(
+        AfterImageMode::parse("paper").unwrap(),
+        AfterImageMode::Paper
+    );
+    assert_eq!(AfterImageMode::Paper.as_str(), "paper");
+    assert!(AfterImageMode::parse("stable").is_err());
+    assert!(AfterImageMode::parse("paper115").is_err());
+
+    // 2. Paper clamps pcc to [-1, 1] without explosion on constant streams
+    let mut ns_const = NetStat::default().with_mode(AfterImageMode::Paper);
+    assert_eq!(ns_const.num_features(), 115);
     for i in 0..50 {
         let t = 1000.0 + (i as f64) * 0.037;
-        let v = ns_stable
+        let v = ns_const
             .update_get_stats(
                 Some(0),
                 "00:11:22:33:44:55",
@@ -728,18 +741,18 @@ fn test_afterimage_modes_stable_and_paper115() {
                 t,
             )
             .unwrap();
-        // Check all pcc columns (last column of every 7-tuple in HH and HpHp)
+        // Check all pcc columns (last column of every 7-tuple in HH [30..65] and HpHp [80..115])
         for lam_i in 0..5 {
-            let hh_pcc = v[15 + lam_i * 7 + 6];
-            let hp_pcc = v[65 + lam_i * 7 + 6];
+            let hh_pcc = v[30 + lam_i * 7 + 6];
+            let hp_pcc = v[80 + lam_i * 7 + 6];
             assert!((-1.0..=1.0).contains(&hh_pcc), "hh_pcc={hh_pcc}");
             assert!((-1.0..=1.0).contains(&hp_pcc), "hp_pcc={hp_pcc}");
         }
     }
 
-    // 2. Paper115 extracts 115 features (MI + H + HH + HH_jit + HpHp), outputs std (not var),
+    // 3. Paper extracts 115 features (MI + H + HH + HH_jit + HpHp), outputs std (not var),
     //    and zeroes HpHp for non-TCP/UDP packets (ARP / ICMP)
-    let mut ns_paper = NetStat::default().with_mode(AfterImageMode::Paper115);
+    let mut ns_paper = NetStat::default().with_mode(AfterImageMode::Paper);
     assert_eq!(ns_paper.num_features(), 115);
     let headers = ns_paper.get_net_stat_headers();
     assert_eq!(headers.len(), 115);
@@ -794,7 +807,7 @@ fn test_afterimage_modes_stable_and_paper115() {
         )
         .unwrap();
     let h_std = v_tcp[15 + 2]; // H_5_std (after ARP 42 + TCP 100 + TCP 200)
-    assert!(h_std < 100.0, "Paper115 must emit std not var, got {h_std}");
+    assert!(h_std < 100.0, "Paper must emit std not var, got {h_std}");
     let hp_std = v_tcp[80 + 2]; // HpHp_5_std of [100, 200] -> 50.0
     assert!(
         (hp_std - 50.0).abs() < 1e-6,
@@ -859,7 +872,7 @@ fn test_kitnet_threshold_calibration_and_custom_feature_map_grace() {
         max_autoencoder_size: 10,
         fm_grace_period: Some(15),
         ad_grace_period: 40,
-        feature_mode: AfterImageMode::Paper115,
+        feature_mode: AfterImageMode::Paper,
         ..Default::default()
     };
     let mut trainer = Kitsune::from_bytes(&pcap, cfg.clone()).unwrap();
@@ -921,13 +934,13 @@ fn test_cli_stdin_streaming_load_model_and_thresholds() {
         std::process::id()
     ));
 
-    // 1. Pipe raw PCAP into `kitsune run - --mode paper115 --save-model ...`
+    // 1. Pipe raw PCAP into `kitsune run - --mode paper --save-model ...`
     let mut child = Command::new(bin)
         .args([
             "run",
             "-",
             "--mode",
-            "paper115",
+            "paper",
             "--fm-grace",
             "15",
             "--ad-grace",
@@ -956,7 +969,7 @@ fn test_cli_stdin_streaming_load_model_and_thresholds() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("format=pcap"), "stderr={stderr}");
-    assert!(stderr.contains("mode=paper115"), "stderr={stderr}");
+    assert!(stderr.contains("mode=paper"), "stderr={stderr}");
     assert!(stderr.contains("phase=feature_mapping"), "stderr={stderr}");
     assert!(stderr.contains("features=115"), "stderr={stderr}");
     assert!(stderr.contains("executed=29"), "stderr={stderr}");
@@ -968,7 +981,7 @@ fn test_cli_stdin_streaming_load_model_and_thresholds() {
             "run",
             "-",
             "--mode",
-            "paper115",
+            "paper",
             "--load-model",
             model_path.to_str().unwrap(),
         ])
@@ -987,9 +1000,9 @@ fn test_cli_stdin_streaming_load_model_and_thresholds() {
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(stderr2.contains("executed=80"), "stderr2={stderr2}");
 
-    // 3. Pipe raw PCAP into `kitsune extract - --mode paper115 --limit 3`
+    // 3. Pipe raw PCAP into `kitsune extract - --mode paper --limit 3`
     let mut child3 = Command::new(bin)
-        .args(["extract", "-", "--mode", "paper115", "--limit", "3"])
+        .args(["extract", "-", "--mode", "paper", "--limit", "3"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1049,11 +1062,11 @@ fn test_decay_underflow_invalidates_cached_stats() {
 }
 
 #[test]
-fn test_paper115_channel_limit_and_icmp_quoted_socket_isolation() {
-    // 1. Paper115 scales HH channel table limit to host_limit^2 (not host_limit)
+fn test_paper_channel_limit_and_icmp_quoted_socket_isolation() {
+    // 1. Paper scales HH channel table limit to host_limit^2 (not host_limit)
     let mut ns = NetStat::new(Some(vec![1.0]), 16, 4);
     assert_eq!(ns.channel_limit(), 16);
-    ns.set_mode(AfterImageMode::Paper115);
+    ns.set_mode(AfterImageMode::Paper);
     assert_eq!(ns.channel_limit(), 256);
 
     // Insert 20 distinct host pairs (40 directed HH entries > host_limit=16, <= 256)
@@ -1076,7 +1089,7 @@ fn test_paper115_channel_limit_and_icmp_quoted_socket_isolation() {
         assert_eq!(v.len(), 23);
     }
 
-    // 2. ICMP Destination Unreachable quoting inner TCP must NOT populate HpHp in Paper115
+    // 2. ICMP Destination Unreachable quoting inner TCP must NOT populate HpHp in Paper
     //    (both via raw PCAP and via tshark TSV), while Compat keeps tshark port parity.
     let mac_a = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
     let mac_b = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
@@ -1087,14 +1100,14 @@ fn test_paper115_channel_limit_and_icmp_quoted_socket_isolation() {
     let mut fe_paper = FeatureExtractor::from_source(
         PacketSource::from_bytes(&pcap).unwrap(),
         None,
-        NetStat::default().with_mode(AfterImageMode::Paper115),
+        NetStat::default().with_mode(AfterImageMode::Paper),
     );
     let vec_pcap = fe_paper.next_vector().unwrap().unwrap();
     assert!(!fe_paper.last_packet().has_socket);
     assert_eq!(fe_paper.last_packet().src_proto, "51234");
     assert!(
         vec_pcap[80..115].iter().all(|&x| x == 0.0),
-        "Paper115 must zero HpHp on ICMP error packets quoting inner TCP"
+        "Paper must zero HpHp on ICMP error packets quoting inner TCP"
     );
 
     let tsv = "\
@@ -1105,7 +1118,7 @@ frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.
         tsv.as_bytes(),
         CaptureFormat::Tsv,
         None,
-        NetStat::default().with_mode(AfterImageMode::Paper115),
+        NetStat::default().with_mode(AfterImageMode::Paper),
     )
     .unwrap();
     let vec_tsv = fe_tsv.next_vector().unwrap().unwrap();
@@ -1231,8 +1244,8 @@ fn test_max_entries_hard_cap_and_host_limit_eviction_bound() {
     assert!(ns_bad.set_max_entries(Some(0)).is_err());
     assert!(ns_bad.set_max_entries(Some(4)).is_err());
 
-    // 2. Hard max_entries cap strictly bounds total_entries() under IP + port flood in Compat and Paper115
-    for mode in [AfterImageMode::Compat, AfterImageMode::Paper115] {
+    // 2. Hard max_entries cap strictly bounds total_entries() under IP + port flood in Compat and Paper
+    for mode in [AfterImageMode::Compat, AfterImageMode::Paper] {
         let mut ns = NetStat::default()
             .with_mode(mode)
             .with_max_entries(200)
@@ -1269,7 +1282,7 @@ fn test_max_entries_hard_cap_and_host_limit_eviction_bound() {
     // 3. KitsuneConfig with host_limit + evict_on_full (without session_limit or max_entries)
     //    must bound HpHp and HH instead of leaving session_limit unbounded.
     let cfg = KitsuneConfig {
-        feature_mode: AfterImageMode::Paper115,
+        feature_mode: AfterImageMode::Paper,
         host_limit: Some(16),
         evict_on_full: true,
         ..Default::default()
@@ -1406,7 +1419,7 @@ fn test_warm_restart_kitsune_snapshot_parity() {
         max_autoencoder_size: 10,
         fm_grace_period: Some(15),
         ad_grace_period: 40,
-        feature_mode: AfterImageMode::Paper115,
+        feature_mode: AfterImageMode::Paper,
         ..Default::default()
     };
 
@@ -1516,7 +1529,7 @@ fn test_ipv6_ah_extension_header_and_cli_new_flags() {
                 "run",
                 "-",
                 "--mode",
-                "paper115",
+                "paper",
                 "--lambdas",
                 "5,1,0.1",
                 "--seed",
@@ -1596,13 +1609,13 @@ fn test_edge_cases_small_alpha_limit_shrink_nonfinite_and_corrupted_json() {
         assert!(th.is_finite() && th > 0.0, "alpha={alpha} yielded th={th}");
     }
 
-    // 2. Minimum max_entries = 7 works for 2D channels (HH + HpHp) in both Compat & Paper115,
+    // 2. Minimum max_entries = 7 works for 2D channels (HH + HpHp) in both Compat & Paper,
     //    rejects < 7, handles usize::MAX without overflow, and shrinking budget evicts cleanly.
     let mut ns_check = NetStat::default();
     assert!(ns_check.set_max_entries(Some(6)).is_err());
     assert!(ns_check.set_max_entries(Some(usize::MAX)).is_ok());
 
-    for mode in [AfterImageMode::Compat, AfterImageMode::Paper115] {
+    for mode in [AfterImageMode::Compat, AfterImageMode::Paper] {
         let mut ns = NetStat::new(Some(vec![1.0]), 16, 4)
             .with_mode(mode)
             .with_max_entries(7)

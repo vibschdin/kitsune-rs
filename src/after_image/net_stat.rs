@@ -10,12 +10,12 @@ pub const DEFAULT_LAMBDAS: [f64; 5] = [5.0, 3.0, 1.0, 0.1, 0.01];
 /// Network channel statistics manager (`netStat` in `netStat.py`).
 ///
 /// Tracks damped incremental statistics across `lambdas.len()` time windows:
-/// - In [`AfterImageMode::Compat`] / [`AfterImageMode::CompatStable`] (**100 features** for 5 λ):
+/// - In [`AfterImageMode::Compat`] (**100 features** for 5 λ):
 ///   1. **MI (`3 * L`)**: Source MAC-IP relationship bandwidth (`srcMAC + srcIP`)
 ///   2. **HH (`7 * L`)**: Host-to-Host 1D + 2D bandwidth & correlation (`srcIP` <-> `dstIP`)
 ///   3. **HH_jit (`3 * L`)**: Host-to-Host inter-packet arrival jitter (`srcIP + dstIP`)
 ///   4. **HpHp (`7 * L`)**: Socket-to-Socket (or MAC-to-MAC for ARP) 1D + 2D traffic
-/// - In [`AfterImageMode::Paper115`] (**115 features** for 5 λ, matching NDSS'18 Table II):
+/// - In [`AfterImageMode::Paper`] (**115 features** for 5 λ, matching NDSS'18 Table II):
 ///   1. **MI (`3 * L`)**: Source MAC-IP 1D `[weight, mean, std]`
 ///   2. **H (`3 * L`)**: Source IP 1D `[weight, mean, std]`
 ///   3. **HH (`7 * L`)**: Directional Host-to-Host 1D + 2D (`srcIP->dstIP` <-> `dstIP->srcIP`)
@@ -139,7 +139,7 @@ impl NetStat {
 
     /// Sets the [`AfterImageMode`] across all underlying [`IncStatDB`] hash tables.
     ///
-    /// In [`AfterImageMode::Paper115`], `HH` tracks directed host pairs (`srcIP->dstIP`)
+    /// In [`AfterImageMode::Paper`], `HH` tracks directed host pairs (`srcIP->dstIP`)
     /// rather than per-host streams, so its capacity scales to `host_limit * host_limit`
     /// (matching `HH_jit`), unless a hard global [`max_entries`](Self::set_max_entries)
     /// budget is active.
@@ -149,8 +149,8 @@ impl NetStat {
             self.apply_max_entries(budget);
         } else {
             let hh_limit = match mode {
-                AfterImageMode::Paper115 => self.host_limit.saturating_mul(self.host_limit),
-                AfterImageMode::Compat | AfterImageMode::CompatStable => self.host_limit,
+                AfterImageMode::Paper => self.host_limit.saturating_mul(self.host_limit),
+                AfterImageMode::Compat => self.host_limit,
             };
             self.ht_h.set_limit(hh_limit);
         }
@@ -210,8 +210,8 @@ impl NetStat {
             self.max_entries = None;
             let jit_limit = self.host_limit.saturating_mul(self.host_limit);
             let hh_limit = match self.mode {
-                AfterImageMode::Paper115 => jit_limit,
-                AfterImageMode::Compat | AfterImageMode::CompatStable => self.host_limit,
+                AfterImageMode::Paper => jit_limit,
+                AfterImageMode::Compat => self.host_limit,
             };
             self.ht_mi.set_limit(self.mac_host_limit);
             self.ht_src.set_limit(self.host_limit);
@@ -237,7 +237,7 @@ impl NetStat {
     fn apply_max_entries(&mut self, budget: usize) {
         let pct = |p: u128| ((budget as u128 * p) / 100) as usize;
         match self.mode {
-            AfterImageMode::Paper115 => {
+            AfterImageMode::Paper => {
                 // 5 active tables: MI (15%), H (10%), HH (25%), HH_jit (15%), HpHp (35%)
                 // 2D covariance tables (HH, HpHp) require at least 2 slots each.
                 let mins = [1usize, 1, 2, 1, 2];
@@ -269,7 +269,7 @@ impl NetStat {
                 self.ht_jit.set_limit(caps[3]);
                 self.ht_hp.set_limit(caps[4]);
             }
-            AfterImageMode::Compat | AfterImageMode::CompatStable => {
+            AfterImageMode::Compat => {
                 // 4 active tables: MI (15%), HH (25%), HH_jit (20%), HpHp (40%); H unused
                 // 2D covariance tables (HH, HpHp) require at least 2 slots each.
                 let mins = [1usize, 2, 1, 2];
@@ -381,7 +381,7 @@ impl NetStat {
         &self.lambdas
     }
 
-    /// Number of features extracted per packet (`100` in Compat/CompatStable, `115` in Paper115 for 5 λ).
+    /// Number of features extracted per packet (`100` in `Compat`, `115` in `Paper` for 5 λ).
     #[inline]
     pub fn num_features(&self) -> usize {
         self.mode.features_per_lambda() * self.lambdas.len()
@@ -393,8 +393,8 @@ impl NetStat {
         self.host_limit
     }
 
-    /// Active capacity of the Host-to-Host (`HH`) table (`host_limit` in Compat/CompatStable,
-    /// `host_limit.saturating_mul(host_limit)` in Paper115, or the configured budget when
+    /// Active capacity of the Host-to-Host (`HH`) table (`host_limit` in `Compat`,
+    /// `host_limit.saturating_mul(host_limit)` in `Paper`, or the configured budget when
     /// `max_entries` / `set_table_limits` is active).
     #[inline]
     pub fn channel_limit(&self) -> usize {
@@ -417,7 +417,7 @@ impl NetStat {
     /// and writes the resulting feature vector directly into `out`.
     ///
     /// Preserves exact outer-protocol TCP/UDP socket classification (`rec.has_socket`) so
-    /// ICMP error messages quoting inner TCP/UDP headers do not pollute `HpHp` in [`AfterImageMode::Paper115`].
+    /// ICMP error messages quoting inner TCP/UDP headers do not pollute `HpHp` in [`AfterImageMode::Paper`].
     pub fn update_get_stats_record_into(
         &mut self,
         rec: &crate::parser::PacketRecord,
@@ -511,14 +511,14 @@ impl NetStat {
             }
         }
 
-        if self.mode == AfterImageMode::Paper115 {
+        if self.mode == AfterImageMode::Paper {
             let has_socket = explicit_has_socket.unwrap_or_else(|| {
                 !src_protocol.is_empty()
                     && !dst_protocol.is_empty()
                     && src_protocol != "arp"
                     && src_protocol != "icmp"
             });
-            return self.update_get_stats_paper115(
+            return self.update_get_stats_paper(
                 src_mac,
                 src_ip,
                 src_protocol,
@@ -610,7 +610,7 @@ impl NetStat {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update_get_stats_paper115(
+    fn update_get_stats_paper(
         &mut self,
         src_mac: &str,
         src_ip: &str,
@@ -752,10 +752,10 @@ impl NetStat {
         Ok(out)
     }
 
-    /// Returns the ordered list of feature names (`100` in Compat/CompatStable, `115` in Paper115 for 5 λ).
+    /// Returns the ordered list of feature names (`100` in `Compat`, `115` in `Paper` for 5 λ).
     pub fn get_net_stat_headers(&self) -> Vec<String> {
         let l_len = self.lambdas.len();
-        let include_h = self.mode == AfterImageMode::Paper115;
+        let include_h = self.mode == AfterImageMode::Paper;
         let mut mi_headers = Vec::with_capacity(3 * l_len);
         let mut h_headers = Vec::with_capacity(if include_h { 3 * l_len } else { 0 });
         let mut hh_headers = Vec::with_capacity(7 * l_len);

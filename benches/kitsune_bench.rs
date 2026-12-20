@@ -78,14 +78,7 @@ fn main() {
     // 1. AfterImage NetStat hot-path (warm multi-flow traffic)
     for (label, mode) in [
         ("AfterImage NetStat (compat, 100d)", AfterImageMode::Compat),
-        (
-            "AfterImage NetStat (stable, 100d)",
-            AfterImageMode::CompatStable,
-        ),
-        (
-            "AfterImage NetStat (paper115, 115d)",
-            AfterImageMode::Paper115,
-        ),
+        ("AfterImage NetStat (paper, 115d)", AfterImageMode::Paper),
     ] {
         let mut ns = NetStat::default().with_mode(mode);
         let mut out = vec![0.0; ns.num_features()];
@@ -202,10 +195,7 @@ fn main() {
 
     for (label, mode) in [
         ("End-to-End Kitsune PCAP (compat)", AfterImageMode::Compat),
-        (
-            "End-to-End Kitsune PCAP (paper115)",
-            AfterImageMode::Paper115,
-        ),
+        ("End-to-End Kitsune PCAP (paper)", AfterImageMode::Paper),
     ] {
         let cfg = KitsuneConfig {
             max_autoencoder_size: 10,

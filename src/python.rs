@@ -1078,7 +1078,7 @@ impl PyFeatureExtractor {
         self.inner.net_stat().total_entries()
     }
 
-    /// Returns the number of features produced per packet (`100` in `compat`/`stable`, `115` in `paper115`).
+    /// Returns the number of features produced per packet (`100` in `compat`, `115` in `paper`).
     fn get_num_features(&self) -> usize {
         self.inner.num_features()
     }
@@ -1098,8 +1098,8 @@ impl PyFeatureExtractor {
         self.inner.packets_processed()
     }
 
-    /// Returns the next packet's feature vector (`100`-dim in `compat`/`stable`, `115`-dim in
-    /// `paper115` for default lambdas) as a 1D NumPy array, or an empty 1D NumPy array at EOF.
+    /// Returns the next packet's feature vector (`100`-dim in `compat`, `115`-dim in
+    /// `paper` for default lambdas) as a 1D NumPy array, or an empty 1D NumPy array at EOF.
     fn get_next_vector<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
         match self.inner.next_vector().map_err(to_py_err)? {
             Some(vec) => Ok(PyArray1::from_vec(py, vec)),

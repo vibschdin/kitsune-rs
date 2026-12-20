@@ -20,45 +20,39 @@ pub enum AfterImageMode {
     /// legacy `w3` covariance and double-update semantics).
     #[default]
     Compat,
-    /// Same 100-feature layout as `Kitsune-py`, with numerical stability guards:
-    /// clamps Pearson correlation (`pcc`) to `[-1.0, 1.0]` and zeroes `pcc` under
-    /// catastrophic floating-point cancellation when variance is at the noise floor.
-    CompatStable,
     /// Strict NDSS'18 paper formulation (115 features across 5 channel groups:
     /// `MI`, `H`, `HH`, `HH_jit`, `HpHp`), outputting standard deviation `σ`,
     /// paper covariance `SR_ij / (w_i + w_j)` updated once per packet, zeroed `HpHp`
     /// on non-TCP/UDP traffic, and numerically stable clamped `pcc`.
-    Paper115,
+    Paper,
 }
 
 impl AfterImageMode {
-    /// Canonical lowercase name of this mode (`"compat"`, `"stable"`, or `"paper115"`).
+    /// Canonical lowercase name of this mode (`"compat"` or `"paper"`).
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Compat => "compat",
-            Self::CompatStable => "stable",
-            Self::Paper115 => "paper115",
+            Self::Paper => "paper",
         }
     }
 
-    /// Number of features extracted per decay window λ (`20` in Compat/CompatStable, `23` in Paper115).
+    /// Number of features extracted per decay window λ (`20` in `Compat`, `23` in `Paper`).
     #[inline]
     pub const fn features_per_lambda(self) -> usize {
         match self {
-            Self::Compat | Self::CompatStable => 20,
-            Self::Paper115 => 23,
+            Self::Compat => 20,
+            Self::Paper => 23,
         }
     }
 
-    /// Parses a mode string (`"compat"`, `"stable"` / `"compat_stable"`, `"paper"` / `"paper115"`).
+    /// Parses a mode string (`"compat"` or `"paper"`).
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "compat" | "legacy" | "kitsune-py" => Ok(Self::Compat),
-            "stable" | "compat_stable" | "compat-stable" => Ok(Self::CompatStable),
-            "paper" | "paper115" | "paper_115" | "paper-115" | "strict" => Ok(Self::Paper115),
+            "paper" | "strict" => Ok(Self::Paper),
             _ => Err(KitsuneError::InvalidParameter(format!(
-                "Invalid AfterImage mode '{s}' (expected 'compat', 'stable', or 'paper115')"
+                "Invalid AfterImage mode '{s}' (expected 'compat' or 'paper')"
             ))),
         }
     }
@@ -246,15 +240,6 @@ impl IncStat {
         };
         self.cur_var = (raw - self.cur_mean * self.cur_mean).abs();
         [self.w, self.cur_mean, self.cur_var]
-    }
-
-    /// Computes 1D summary `[weight, mean, variance]` with cancellation-guarded variance.
-    #[inline]
-    pub fn allstats_1d_stable(&mut self) -> [f64; 3] {
-        let m = self.mean();
-        let v = self.var_stable();
-        self.cur_var = v;
-        [self.w, m, v]
     }
 
     /// Computes 1D summary `[weight, mean, std]` (actual standard deviation `σ`, Paper Table I).
@@ -536,7 +521,7 @@ impl IncStatDB {
         self.mode
     }
 
-    /// Sets the [`AfterImageMode`] (`Compat`, `CompatStable`, or `Paper115`).
+    /// Sets the [`AfterImageMode`] (`Compat` or `Paper`).
     #[inline]
     pub fn set_mode(&mut self, mode: AfterImageMode) {
         self.mode = mode;
@@ -1040,7 +1025,7 @@ impl IncStatDB {
     #[inline]
     fn get_or_create_cov_for_indices(&mut self, idx1: usize, idx2: usize, init_time: f64) -> usize {
         if idx1 != idx2 {
-            // Fast path: single-partner streams (100% of Paper115 directed channels) skip cov_map lookup
+            // Fast path: single-partner streams (100% of Paper directed channels) skip cov_map lookup
             if let Some(&first_cov) = self.stat(idx1).covs.first() {
                 let p = self.cov(first_cov).stats;
                 if (p[0] == idx1 && p[1] == idx2) || (p[0] == idx2 && p[1] == idx1) {
@@ -1063,7 +1048,7 @@ impl IncStatDB {
             return cov_idx;
         }
 
-        if self.mode == AfterImageMode::Paper115 {
+        if self.mode == AfterImageMode::Paper {
             if let Some(&cov_idx) = self
                 .stat(idx1)
                 .covs
@@ -1121,7 +1106,7 @@ impl IncStatDB {
 
         // Decay residuals
         let lambda = self.stat(src_stat_idx).lambda;
-        if self.mode == AfterImageMode::Paper115 {
+        if self.mode == AfterImageMode::Paper {
             self.cov_mut(cov_idx).process_decay_paper(t, inc, lambda);
         } else {
             self.cov_mut(cov_idx).process_decay(t, inc, lambda);
@@ -1174,19 +1159,7 @@ impl IncStatDB {
                 let pcc = if ss != 0.0 { cov_val / ss } else { 0.0 };
                 [cov_val, pcc]
             }
-            AfterImageMode::CompatStable => {
-                let cov_val = self.cov(cov_idx).cov();
-                let s0_std = self.stat_mut(pair[0]).var_stable().sqrt();
-                let s1_std = self.stat_mut(pair[1]).var_stable().sqrt();
-                let ss = s0_std * s1_std;
-                let pcc = if ss > 1e-15 {
-                    (cov_val / ss).clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                [cov_val, pcc]
-            }
-            AfterImageMode::Paper115 => {
+            AfterImageMode::Paper => {
                 // Paper Table I: Cov = SR_ij / (w_i + w_j)
                 let w_sum = self.stat(pair[0]).w + self.stat(pair[1]).w;
                 let cf3 = self.cov(cov_idx).cf3;
@@ -1231,8 +1204,7 @@ impl IncStatDB {
     fn pull_1d_stats(&mut self, idx: usize) -> [f64; 3] {
         match self.mode {
             AfterImageMode::Compat => self.stat_mut(idx).allstats_1d(),
-            AfterImageMode::CompatStable => self.stat_mut(idx).allstats_1d_stable(),
-            AfterImageMode::Paper115 => self.stat_mut(idx).allstats_1d_std(),
+            AfterImageMode::Paper => self.stat_mut(idx).allstats_1d_std(),
         }
     }
 
@@ -1313,7 +1285,7 @@ impl IncStatDB {
             )));
         }
         let lam = self.resolve_lambda(lambda);
-        if self.mode == AfterImageMode::Paper115 {
+        if self.mode == AfterImageMode::Paper {
             // Single clean update without Kitsune-py's double update_cov quirk
             let idx1 = self.register_with_protected(id1, lam, t1, false, None)?;
             let idx2 = self.register_with_protected(id2, lam, t1, false, Some(idx1))?;
@@ -1410,7 +1382,7 @@ impl IncStatDB {
             };
 
             if hit1 && hit2 {
-                if self.mode == AfterImageMode::Paper115 {
+                if self.mode == AfterImageMode::Paper {
                     for i in 0..n {
                         let idx1 = idxs1[i];
                         let idx2 = idxs2[i];
@@ -1424,7 +1396,7 @@ impl IncStatDB {
                         out[base + 3..base + 7].copy_from_slice(&s2);
                     }
                 } else {
-                    // Exact Compat / CompatStable semantics (1D update incl. existing covs, then 2D update)
+                    // Exact Compat semantics (1D update incl. existing covs, then 2D update)
                     for i in 0..n {
                         let idx1 = idxs1[i];
                         let idx2 = idxs2[i];
