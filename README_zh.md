@@ -31,8 +31,8 @@
         │  纯 Rust 零堆分配流式协议解析（IPv4/IPv6, TCP/UDP, ARP, ICMP 及内嵌报文, VLAN, Linux SLL）
         ▼
    AfterImage (NetStat / IncStatDB)
-        │  在 5 个时间衰减窗口 λ ∈ {5, 3, 1, 0.1, 0.01} 上维护 1D 与 2D 指数衰减增量统计量
-        │  ──► 提取 100 维（compat）或 115 维（paper）特征向量 + O(1) 抗 DoS 内存驱逐
+        │  在可配置的时间衰减窗口（默认 L = 5，λ ∈ {5, 3, 1, 0.1, 0.01}）上维护 1D 与 2D 指数衰减增量统计量
+        │  ──► 提取 20×L 维（compat，默认 100 维）或 23×L 维（paper，默认 115 维）特征向量 + O(1) 抗 DoS 内存驱逐
         ▼
    CorClust (增量相关性特征映射)
         │  在特征映射宽限期（FM Grace Period）内增量计算特征相关性矩阵并进行单链接层次聚类
@@ -49,23 +49,23 @@
 
 原版 `ymirsky/Kitsune-py` 依赖外部 `tshark`（先转换生成大型 `.tsv` 文件落盘）或慢速 `scapy` 解析流量，并在纯 Python 中逐包更新统计量与神经网络。`kitsune-rs` 用安全 Rust 重构了完整数据链路：
 
-| 特性维度              | 原版 `ymirsky/Kitsune-py`                   | `kitsune-rs`                                                                                          |
-| :-------------------- | :------------------------------------------ | :---------------------------------------------------------------------------------------------------- |
-| **核心计算引擎**      | 纯 Python + NumPy + SciPy                   | **100% 安全 Rust**（Arena 连续内存索引 + 零热路径堆内存分配）                                         |
-| **流量解析依赖**      | 依赖外部 `tshark` 进程落盘转换或 `scapy`    | **纯 Rust 原生流式解析 `.pcap` / `.pcapng` / `.tsv` / `stdin`**（无需 `libpcap` 或 `tshark`）         |
-| **特征模式**          | 仅 100 维（未裁剪 `pcc`，扫描时 `O(deg)`）  | `compat`（100 维严格对齐）、`paper`（严格 NDSS'18 115 维、裁剪 `pcc`、真 `O(1)`）                     |
-| **处理吞吐量**        | ~647 – 2,762 包/秒（读取预解析 TSV）        | **28.3k – 273k 包/秒**（`paper` 全量跑完 76.4 万 Mirai 包仅需 **2.8–3.2 秒**）                        |
-| **阈值与校准**        | 依赖外部离线脚本（`example.py`）            | 内置收敛预热 `φ·β`、在线 `LogNormalCalibrator`（`p-value`/`alpha`）及 `--cal-grace` 冻结权重校准      |
-| **安全加固 (Sec VI)** | 内存无上限（`cleanOutOldRecords` 存在缺陷） | 硬上限 `--max-entries` + 大表 `O(1)` 时钟驱逐（`--evict-on-full`）+ 抗污染过滤（`--train-threshold`） |
-| **状态持久化**        | 不支持保存训练好的模型                      | 原生支持模型保存（`--save-model`）与全量热重启快照（`--save-state` = `KitNET` + `NetStat`）           |
-| **多线程并发**        | 受限于 Python GIL                           | `Send + Sync`，批处理自动释放 GIL，训练后支持 `&self` 多线程无锁并发推理                              |
-| **Python 生态兼容**   | 原始接口                                    | 完整兼容 `Kitsune` / `KitNET` / `FE` / `netStat` 接口 + NumPy 零拷贝批处理                            |
+| 特性维度              | 原版 `ymirsky/Kitsune-py`                                  | `kitsune-rs`                                                                                                |
+| :-------------------- | :--------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------- |
+| **核心计算引擎**      | 纯 Python + NumPy + SciPy                                  | **100% 安全 Rust**（Arena 连续内存索引 + 零热路径堆内存分配）                                               |
+| **流量解析依赖**      | 依赖外部 `tshark` 进程落盘转换或 `scapy`                   | **纯 Rust 原生流式解析 `.pcap` / `.pcapng` / `.tsv` / `stdin`**（无需 `libpcap` 或 `tshark`）               |
+| **特征模式**          | 仅 `20×L` 维（默认 100 维，未裁剪 `pcc`，扫描时 `O(deg)`） | `compat`（`20×L`，默认 100 维严格对齐）、`paper`（严格 NDSS'18 `23×L`，默认 115 维、裁剪 `pcc`、真 `O(1)`） |
+| **处理吞吐量**        | ~647 – 2,762 包/秒（读取预解析 TSV）                       | **28.3k – 273k 包/秒**（`paper` 全量跑完 76.4 万 Mirai 包仅需 **2.8–3.2 秒**）                              |
+| **阈值与校准**        | 依赖外部离线脚本（`example.py`）                           | 内置收敛预热 `φ·β`、在线 `LogNormalCalibrator`（`p-value`/`alpha`）及 `--cal-grace` 冻结权重校准            |
+| **安全加固 (Sec VI)** | 内存无上限（`cleanOutOldRecords` 存在缺陷）                | 硬上限 `--max-entries` + 大表 `O(1)` 时钟驱逐（`--evict-on-full`）+ 抗污染过滤（`--train-threshold`）       |
+| **状态持久化**        | 不支持保存训练好的模型                                     | 原生支持模型保存（`--save-model`）与全量热重启快照（`--save-state` = `KitNET` + `NetStat`）                 |
+| **多线程并发**        | 受限于 Python GIL                                          | `Send + Sync`，批处理自动释放 GIL，训练后支持 `&self` 多线程无锁并发推理                                    |
+| **Python 生态兼容**   | 原始接口                                                   | 完整兼容 `Kitsune` / `KitNET` / `FE` / `netStat` 接口 + NumPy 零拷贝批处理                                  |
 
 ---
 
 ## 性能基准与数值精度对比
 
-测试环境：**12th Gen Intel Core i5-1240P**（Linux，Rust `1.100.1 --release`），`Kitsune-py` 与 `kitsune-rs` Python 扩展**统一运行在完全相同的 Python `3.12.9` + NumPy `1.26.4` 环境**下（独立原生 `kitsune` CLI 单独列示），数据集为 NDSS'18 官方 **Mirai 僵尸网络流量**（`mirai.pcap`，共 **764,137 个数据包**，62.9 MB，`max_ae = 10`）：
+测试环境：**12th Gen Intel Core i5-1240P**（Linux，Rust `1.100.1 --release`），`Kitsune-py` 与 `kitsune-rs` Python 扩展**统一运行在完全相同的 Python `3.12.9` + NumPy `1.26.4` 环境**下（独立原生 `kitsune` CLI 单独列示），数据集为 NDSS'18 官方 **Mirai 僵尸网络流量**（`mirai.pcap`，共 **764,137 个数据包**，62.9 MB，默认 5 个 λ 窗口，`max_ae = 10`）：
 
 ### 端到端吞吐量、峰值内存与数值对齐精度
 
@@ -245,7 +245,7 @@ fn main() -> kitsune_rs::Result<()> {
 ### 3. 命令行工具（`kitsune`）
 
 ```bash
-# 以严格 NDSS'18 115 维模式运行，开启冻结权重校准、JSONL 告警（α=0.001）、硬上限抗 DoS 内存保护与全量热重启快照
+# 以严格 NDSS'18 paper 模式（默认 5 个 λ 下 115 维）运行，开启冻结权重校准、JSONL 告警（α=0.001）、硬上限抗 DoS 内存保护与全量热重启快照
 kitsune run mirai.pcap \
     --mode paper \
     --max-ae 10 \
@@ -263,11 +263,11 @@ kitsune run mirai.pcap \
 # 加载全量热重启快照（KitNET + NetStat），通过 stdin（'-'）直接对接 tcpdump 进行实时检测
 tcpdump -i eth0 -w - -U | kitsune run - --load-state kitsune_state.json --beta 1.5 --alert-format jsonl
 
-# 导出 100 维（compat）或 115 维（paper）AfterImage 特征 CSV 文件
+# 导出 AfterImage 特征 CSV 文件（默认 5 个 λ 下 compat 为 100 维、paper 为 115 维，可通过 --lambdas 自定义）
 kitsune extract mirai.pcap --mode paper --limit 10000 --output features.csv
 ```
 
-> **特征模式选型建议**：需要与原版 `Kitsune-py` 严格 1:1 数值复现时使用默认的 `--mode compat`；生产实时检测或需要严格还原 NDSS'18 论文 115 维定义、消除 `pcc` 浮点毛刺与最高吞吐量时推荐使用 `--mode paper`（该模式下推荐直接输入 `.pcap`/`.pcapng`，因旧版 19 列 `tshark` `.tsv` 不包含 `icmpv6.type` 字段）。
+> **特征模式选型建议**：需要与原版 `Kitsune-py` 严格 1:1 数值复现时使用默认的 `--mode compat`（`20×L` 维，默认 5 个 λ 下为 100 维）；生产实时检测或需要严格还原 NDSS'18 论文特征定义（`23×L` 维，默认 5 个 λ 下为 115 维）、消除 `pcc` 浮点毛刺与最高吞吐量时推荐使用 `--mode paper`（该模式下推荐直接输入 `.pcap`/`.pcapng`，因旧版 19 列 `tshark` `.tsv` 不包含 `icmpv6.type` 字段）。
 
 ---
 

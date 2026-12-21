@@ -31,8 +31,8 @@ Raw Capture File or Byte Stream (.pcap / .pcapng / .tsv / stdin)
         │  Pure-Rust zero-allocation streaming decoder (IPv4/IPv6, TCP/UDP, ARP, ICMP incl. embedded errors, VLAN, Linux SLL)
         ▼
    AfterImage (NetStat / IncStatDB)
-        │  Damped incremental 1D & 2D stream statistics across 5 decay windows λ ∈ {5, 3, 1, 0.1, 0.01}
-        │  ──► 100-dim (compat) or 115-dim (paper) temporal/spatial feature vector + O(1) anti-DoS eviction
+        │  Damped incremental 1D & 2D stream statistics across configurable decay windows (default L = 5: λ ∈ {5, 3, 1, 0.1, 0.01})
+        │  ──► 20×L (compat, default 100-dim) or 23×L (paper, default 115-dim) temporal/spatial feature vector + O(1) anti-DoS eviction
         ▼
    CorClust (Feature Mapper)
         │  Online correlation tracking + single-linkage hierarchical clustering (FM grace period)
@@ -49,23 +49,23 @@ Raw Capture File or Byte Stream (.pcap / .pcapng / .tsv / stdin)
 
 The reference Python implementation (`ymirsky/Kitsune-py`) relies on external `tshark` (Wireshark) subprocesses or `scapy` for packet parsing and executes incremental statistics and neural-network updates in pure Python. `kitsune-rs` re-implements the entire pipeline in safe Rust:
 
-| Capability             | `ymirsky/Kitsune-py`                                      | `kitsune-rs`                                                                                                     |
-| :--------------------- | :-------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------- |
-| **Core Engine**        | Pure Python + NumPy + SciPy                               | 100% Safe Rust (arena-indexed, zero-alloc hot path)                                                              |
-| **Packet Parsing**     | Shells out to `tshark` (writes `.tsv` to disk) or `scapy` | Built-in streaming `.pcap`, `.pcapng`, `.tsv`, & `stdin` (`-`) parser (no `libpcap` or `tshark` needed)          |
-| **Feature Modes**      | 100-dim only (with unguarded `pcc` spikes & `O(deg)` cov) | `compat` (100-dim exact parity), `paper` (strict NDSS'18 115-dim, clamped `pcc`, true `O(1)`)                    |
-| **Throughput**         | ~647 – 2,762 pkt/s (on pre-parsed TSV)                    | **28.3k – 273k pkt/s** directly from raw `.pcap` (`paper` processes all 764k Mirai packets in **2.8–3.2 s**)     |
-| **Thresholding**       | External offline SciPy script (`example.py`)              | Built-in converged `φ·β`, online `LogNormalCalibrator` (`p-value`/`alpha`), & `--cal-grace` calibration          |
-| **Hardening (Sec VI)** | Unbounded memory (`cleanOutOldRecords` broken)            | Hard `--max-entries` cap + `O(1)` clock eviction (`--evict-on-full`) & contamination guard (`--train-threshold`) |
-| **State Persistence**  | Not supported                                             | JSON model (`--save-model`) & full warm-restart state (`--save-state` = `KitNET` + `NetStat`)                    |
-| **Concurrency**        | Single-threaded Python GIL                                | `Send + Sync`, GIL-detached batch execution & `&self` concurrent scoring                                         |
-| **Python API**         | Original API                                              | Drop-in `Kitsune`, `KitNET`, `FE`, `netStat` aliases + zero-copy NumPy batch APIs                                |
+| Capability             | `ymirsky/Kitsune-py`                                          | `kitsune-rs`                                                                                                            |
+| :--------------------- | :------------------------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------- |
+| **Core Engine**        | Pure Python + NumPy + SciPy                                   | 100% Safe Rust (arena-indexed, zero-alloc hot path)                                                                     |
+| **Packet Parsing**     | Shells out to `tshark` (writes `.tsv` to disk) or `scapy`     | Built-in streaming `.pcap`, `.pcapng`, `.tsv`, & `stdin` (`-`) parser (no `libpcap` or `tshark` needed)                 |
+| **Feature Modes**      | `20×L` only (default 100-dim, unguarded `pcc` & `O(deg)` cov) | `compat` (`20×L`, default 100-dim parity), `paper` (strict NDSS'18 `23×L`, default 115-dim, clamped `pcc`, true `O(1)`) |
+| **Throughput**         | ~647 – 2,762 pkt/s (on pre-parsed TSV)                        | **28.3k – 273k pkt/s** directly from raw `.pcap` (`paper` processes all 764k Mirai packets in **2.8–3.2 s**)            |
+| **Thresholding**       | External offline SciPy script (`example.py`)                  | Built-in converged `φ·β`, online `LogNormalCalibrator` (`p-value`/`alpha`), & `--cal-grace` calibration                 |
+| **Hardening (Sec VI)** | Unbounded memory (`cleanOutOldRecords` broken)                | Hard `--max-entries` cap + `O(1)` clock eviction (`--evict-on-full`) & contamination guard (`--train-threshold`)        |
+| **State Persistence**  | Not supported                                                 | JSON model (`--save-model`) & full warm-restart state (`--save-state` = `KitNET` + `NetStat`)                           |
+| **Concurrency**        | Single-threaded Python GIL                                    | `Send + Sync`, GIL-detached batch execution & `&self` concurrent scoring                                                |
+| **Python API**         | Original API                                                  | Drop-in `Kitsune`, `KitNET`, `FE`, `netStat` aliases + zero-copy NumPy batch APIs                                       |
 
 ---
 
 ## Benchmarks & Numerical Parity
 
-Measured on **12th Gen Intel Core i5-1240P** (Linux, Rust `1.100.1 --release`), with **both** `Kitsune-py` and `kitsune-rs` Python bindings running on the **exact same Python `3.12.9` + NumPy `1.26.4` runtime** (plus standalone native `kitsune` CLI reported separately), on the NDSS'18 **Mirai Botnet** dataset (`mirai.pcap`, **764,137 packets**, 62.9 MB; `max_ae = 10`):
+Measured on **12th Gen Intel Core i5-1240P** (Linux, Rust `1.100.1 --release`), with **both** `Kitsune-py` and `kitsune-rs` Python bindings running on the **exact same Python `3.12.9` + NumPy `1.26.4` runtime** (plus standalone native `kitsune` CLI reported separately), on the NDSS'18 **Mirai Botnet** dataset (`mirai.pcap`, **764,137 packets**, 62.9 MB; default 5 λ windows, `max_ae = 10`):
 
 ### End-to-End Throughput, Peak Memory & Numerical Parity
 
@@ -245,7 +245,7 @@ fn main() -> kitsune_rs::Result<()> {
 ### 3. Command-Line Interface (`kitsune`)
 
 ```bash
-# Run online anomaly detection in strict NDSS'18 115-dim mode with frozen-weight calibration,
+# Run online anomaly detection in strict NDSS'18 paper mode (115-dim with default 5 λ) with frozen-weight calibration,
 # adaptive log-normal alerting (α = 0.001, JSONL), hard anti-DoS entry cap, and warm-state export
 kitsune run mirai.pcap \
     --mode paper \
@@ -264,11 +264,11 @@ kitsune run mirai.pcap \
 # Stream live traffic from tcpdump via stdin ('-') resuming a warm KitNET + NetStat snapshot
 tcpdump -i eth0 -w - -U | kitsune run - --load-state kitsune_state.json --beta 1.5 --alert-format jsonl
 
-# Extract 100-dim (`compat`) or 115-dim (`paper`) AfterImage feature vectors to CSV
+# Extract AfterImage feature vectors to CSV (default 5 λ: 100-dim in `compat`, 115-dim in `paper`; customizable via `--lambdas`)
 kitsune extract mirai.pcap --mode paper --limit 10000 --output features.csv
 ```
 
-> **Feature mode recommendation:** Use `--mode compat` (default) for exact 1:1 numerical parity with `Kitsune-py`; use `--mode paper` for the strict NDSS'18 115-dim formulation, clamped `pcc`, and highest throughput under scan/flood workloads. For `--mode paper`, prefer direct `.pcap`/`.pcapng` input over legacy 19-column `tshark` `.tsv` exports (which omit `icmpv6.type` for ICMPv6 error packets).
+> **Feature mode recommendation:** Use `--mode compat` (default; `20×L` features, 100-dim with the default 5 λ) for exact 1:1 numerical parity with `Kitsune-py`; use `--mode paper` (`23×L` features, 115-dim with the default 5 λ) for the strict NDSS'18 formulation, clamped `pcc`, and highest throughput under scan/flood workloads. For `--mode paper`, prefer direct `.pcap`/`.pcapng` input over legacy 19-column `tshark` `.tsv` exports (which omit `icmpv6.type` for ICMPv6 error packets).
 
 ---
 

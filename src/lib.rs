@@ -13,8 +13,9 @@
 //!    `.pcap`, `.pcapng`, and Wireshark `.tsv` files (Ethernet, VLAN, Linux SLL v1/v2,
 //!    Raw IP, Loopback, IPv4/IPv6, TCP/UDP/ARP/ICMP including embedded ICMP error headers).
 //! 2. **AfterImage ([`after_image`])**: Damped incremental stream statistics engine
-//!    ([`IncStatDB`] and [`NetStat`]) extracting `100` ([`AfterImageMode::Compat`]) or
-//!    `115` ([`AfterImageMode::Paper`]) temporal/spatial channel features per packet
+//!    ([`IncStatDB`] and [`NetStat`]) extracting `20 * L` ([`AfterImageMode::Compat`],
+//!    `100` for the default 5 decay windows) or `23 * L` ([`AfterImageMode::Paper`],
+//!    `115` for the default 5 decay windows) temporal/spatial channel features per packet
 //!    (`O(1)` per active channel in [`AfterImageMode::Paper`]).
 //! 3. **KitNET ([`kitnet`])**: Online incremental correlation feature clustering ([`CorClust`])
 //!    paired with a two-layer ensemble of tied-weight denoising autoencoders

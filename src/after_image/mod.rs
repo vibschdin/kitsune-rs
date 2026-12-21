@@ -16,14 +16,16 @@ use rustc_hash::FxHashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AfterImageMode {
-    /// Exact 1:1 compatibility with `ymirsky/Kitsune-py` (100 features, variance in 1D,
-    /// legacy `w3` covariance and double-update semantics).
+    /// Exact 1:1 compatibility with `ymirsky/Kitsune-py` (`20 * L` features — `100`
+    /// for the default 5 λ windows — variance in 1D, legacy `w3` covariance and
+    /// double-update semantics).
     #[default]
     Compat,
-    /// Strict NDSS'18 paper formulation (115 features across 5 channel groups:
-    /// `MI`, `H`, `HH`, `HH_jit`, `HpHp`), outputting standard deviation `σ`,
-    /// paper covariance `SR_ij / (w_i + w_j)` updated once per packet, zeroed `HpHp`
-    /// on non-TCP/UDP traffic, and numerically stable clamped `pcc`.
+    /// Strict NDSS'18 paper formulation (`23 * L` features — `115` for the default
+    /// 5 λ windows — across 5 channel groups: `MI`, `H`, `HH`, `HH_jit`, `HpHp`),
+    /// outputting standard deviation `σ`, paper covariance `SR_ij / (w_i + w_j)`
+    /// updated once per packet, zeroed `HpHp` on non-TCP/UDP traffic, and
+    /// numerically stable clamped `pcc`.
     Paper,
 }
 

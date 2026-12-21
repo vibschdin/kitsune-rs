@@ -1078,7 +1078,8 @@ impl PyFeatureExtractor {
         self.inner.net_stat().total_entries()
     }
 
-    /// Returns the number of features produced per packet (`100` in `compat`, `115` in `paper`).
+    /// Returns the number of features produced per packet (`20 * L` in `compat`, `23 * L` in
+    /// `paper`; `100` / `115` for the default 5 λ windows).
     fn get_num_features(&self) -> usize {
         self.inner.num_features()
     }

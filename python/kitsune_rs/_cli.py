@@ -69,7 +69,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_p.add_argument(
         "--mode",
         default="compat",
-        help="AfterImage feature mode: compat (100-dim) or paper (115-dim)",
+        help=(
+            "AfterImage feature mode: compat (20*L; default 100-dim) "
+            "or paper (23*L; default 115-dim)"
+        ),
     )
     run_p.add_argument(
         "-o", "--output", help="Optional CSV output path for per-packet RMSE scores"
@@ -235,7 +238,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ext_p.add_argument(
         "--mode",
         default="compat",
-        help="AfterImage feature mode: compat (100-dim) or paper (115-dim)",
+        help=(
+            "AfterImage feature mode: compat (20*L; default 100-dim) "
+            "or paper (23*L; default 115-dim)"
+        ),
     )
     ext_p.add_argument(
         "--lambdas",
