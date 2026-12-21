@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -38,10 +39,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
-      - name: Run Clippy (all features & minimal)
+      - name: Run Clippy (all features, minimal & Python wheel features)
         run: |
           cargo clippy --locked --all-targets --features cli,serde,python -- -D warnings
           cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --lib --features extension-module,abi3,serde -- -D warnings
       - name: Check independent Rust feature combinations
         run: |
           cargo check --locked --no-default-features --features cli
@@ -63,6 +65,19 @@ jobs:
         run: cargo doc --locked --no-deps --features cli,serde
       - name: Verify crates.io package archive
         run: cargo package --locked
+      - name: Verify Python sdist & metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync maturin sdist --out dist-sdist
+          uvx twine==7.0.0 check --strict dist-sdist/*
+          rm -rf dist-sdist
+      - name: Lint GitHub Actions workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          uvx --from actionlint-py==1.7.12.24 actionlint
+          uvx zizmor==1.33.1 --offline .github
 
   msrv:
     name: MSRV Check (Rust 1.85)
@@ -116,7 +131,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -128,6 +144,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build abi3 wheel with maturin (fast CI profile)
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        env:
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         with:
           command: build
           args: --profile ci --locked --out dist -i python
@@ -146,4 +164,34 @@ jobs:
             uv pip install --python .venv --no-deps --no-index --find-links dist kitsune-rs
             uv run --no-sync pytest tests/test_python.py -v
             echo "::endgroup::"
+          done
+
+  ci-pass:
+    name: CI Gate
+    needs: [lint-and-package, msrv, rust-tests, python-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI jobs succeeded
+        shell: bash
+        env:
+          LINT_RESULT: ${{ needs.lint-and-package.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+          RUST_TESTS_RESULT: ${{ needs.rust-tests.result }}
+          PYTHON_TESTS_RESULT: ${{ needs.python-tests.result }}
+        run: |
+          set -euo pipefail
+          for pair in \
+            "lint-and-package:${LINT_RESULT}" \
+            "msrv:${MSRV_RESULT}" \
+            "rust-tests:${RUST_TESTS_RESULT}" \
+            "python-tests:${PYTHON_TESTS_RESULT}"; do
+            job="${pair%%:*}"
+            result="${pair#*:}"
+            echo "${job}: ${result}"
+            if [[ "${result}" != "success" ]]; then
+              echo "::error::Required job '${job}' did not succeed (result: ${result})"
+              exit 1
+            fi
           done

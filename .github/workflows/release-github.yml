@@ -60,7 +60,7 @@ jobs:
             should_publish="false"
           fi
 
-          if [[ "${should_publish}" == "true" && ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          if [[ "${should_publish}" == "true" && ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Tag '${release_tag}' must look like vX.Y.Z"
             exit 1
           fi
@@ -98,6 +98,24 @@ jobs:
           fi
 
           echo "version_tag=${version_tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Pre-flight check existing GitHub Release
+        if: steps.resolve.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.resolve.outputs.release_tag }}
+          ALLOW_CLOBBER: ${{ inputs.allow_clobber || false }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            is_draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft)
+            if [[ "${is_draft}" != "true" && "${ALLOW_CLOBBER}" != "true" ]]; then
+              echo "::error::Published release '${TAG}' already exists. Re-run with allow_clobber=true to overwrite assets."
+              exit 1
+            fi
+          fi
 
   build:
     name: Build CLI (${{ matrix.target }})
@@ -138,23 +156,27 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build native kitsune CLI
+        shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
-        run: cargo build --release --locked --bin kitsune --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin kitsune --target "${TARGET}"
 
       - name: Smoke test binary (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/release/kitsune"
+          bin="target/${TARGET}/release/kitsune"
           "$bin" --version
           "$bin" --help > /dev/null
           "$bin" run .github/scripts/smoke_sample.tsv --fm-grace 2 --ad-grace 4 --max-ae 4 -o smoke.csv
           line_count=$(wc -l < smoke.csv | tr -d ' ')
           test "${line_count}" -eq 9
           rm -f smoke.csv
-          if [[ "${{ matrix.target }}" == *"-linux-musl" ]]; then
+          if [[ "${TARGET}" == *"-linux-musl" ]]; then
             file "$bin"
             file "$bin" | grep -qi 'static'
           fi
@@ -162,9 +184,11 @@ jobs:
       - name: Smoke test binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
-          $bin = "target/${{ matrix.target }}/release/kitsune.exe"
+          $bin = "target/$env:TARGET/release/kitsune.exe"
           & $bin --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $bin --help | Out-Null
@@ -181,12 +205,13 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
         run: |
           set -euo pipefail
-          name="kitsune-rs-${VERSION_TAG}-${{ matrix.target }}"
+          name="kitsune-rs-${VERSION_TAG}-${TARGET}"
           mkdir -p "dist/${name}"
-          cp "target/${{ matrix.target }}/release/kitsune" "dist/${name}/"
+          cp "target/${TARGET}/release/kitsune" "dist/${name}/"
           cp LICENSE README.md README_zh.md "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           rm -rf "dist/${name}"
@@ -195,12 +220,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          TARGET: ${{ matrix.target }}
           VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $name = "kitsune-rs-$env:VERSION_TAG-${{ matrix.target }}"
+          $name = "kitsune-rs-$env:VERSION_TAG-$env:TARGET"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/kitsune.exe" "dist/$name/"
+          Copy-Item "target/$env:TARGET/release/kitsune.exe" "dist/$name/"
           Copy-Item LICENSE, README.md, README_zh.md "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           Remove-Item -Recurse -Force "dist/$name"
@@ -246,8 +272,9 @@ jobs:
               exit 1
             fi
           done
-          total_count=$(ls -1 | wc -l)
-          test "${total_count}" -eq "${#expected[@]}"
+          shopt -s nullglob
+          all_files=(*)
+          test "${#all_files[@]}" -eq "${#expected[@]}"
           sha256sum "${expected[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -276,6 +303,23 @@ jobs:
           name: release-bundle
           path: dist
 
+      - name: Verify release overwrite guard
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+          ALLOW_CLOBBER: ${{ inputs.allow_clobber || false }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            is_draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft)
+            if [[ "${is_draft}" != "true" && "${ALLOW_CLOBBER}" != "true" ]]; then
+              echo "::error::Published release '${TAG}' already exists. Re-run with allow_clobber=true to overwrite assets."
+              exit 1
+            fi
+          fi
+
       - name: Generate SLSA build provenance attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -288,15 +332,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.release_tag }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-          ALLOW_CLOBBER: ${{ inputs.allow_clobber || false }}
         run: |
           set -euo pipefail
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            is_draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft)
-            if [[ "${is_draft}" != "true" && "${ALLOW_CLOBBER}" != "true" ]]; then
-              echo "::error::Published release '${TAG}' already exists. Re-run with allow_clobber=true to overwrite assets."
-              exit 1
-            fi
             gh release upload "${TAG}" dist/* --clobber
           else
             args=(

@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "!v*-*"
   workflow_dispatch:
     inputs:
       publish_target:
@@ -76,7 +77,7 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: auto
+          enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Build manylinux wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -169,9 +170,11 @@ jobs:
           architecture: ${{ matrix.platform.python_arch }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: auto
+          enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Build Windows abi3 wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        env:
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         with:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist -i python
@@ -225,14 +228,15 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: auto
+          enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Build macOS abi3 wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.platform.macosx_deployment_target }}
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --locked --out dist -i python
+          args: --release --locked --out dist -i "${{ steps.setup-python.outputs.python-path }}"
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Smoke test macOS wheel
         shell: bash
@@ -295,7 +299,7 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: auto
+          enable-cache: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -341,6 +345,7 @@ jobs:
         shell: bash
         env:
           PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+          MATURIN_PEP517_ARGS: --locked
         run: |
           set -euo pipefail
           uv venv .sdist-venv --python "${PYTHON_PATH}"
@@ -369,7 +374,7 @@ jobs:
         with:
           name: pypi-bundle
           path: dist
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
 
@@ -387,4 +392,4 @@ jobs:
         with:
           name: pypi-bundle
           path: dist
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

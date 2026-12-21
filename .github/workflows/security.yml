@@ -6,11 +6,17 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - deny.toml
+      - pyproject.toml
+      - uv.lock
       - .github/workflows/security.yml
   pull_request:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - deny.toml
+      - pyproject.toml
+      - uv.lock
       - .github/workflows/security.yml
   schedule:
     - cron: "0 3 * * 1"
@@ -24,17 +30,40 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  cargo-audit:
-    name: RustSec Security Audit
+  cargo-deny:
+    name: Rust Security & License Audit (cargo-deny)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: read
-      checks: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+      - uses: EmbarkStudios/cargo-deny-action@3fd3802e88374d3fe9159b834c7714ec57d6c979 # v2.0.15
         with:
-          token: ${{ github.token }}
+          command: check
+          arguments: --locked
+
+  python-audit:
+    name: Python Dependency Audit (pip-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Audit locked Python dependencies
+        shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          uv sync --locked --no-install-project --python "${PYTHON_PATH}"
+          uv pip freeze --python .venv > requirements-audit.txt
+          uvx pip-audit==2.10.1 --no-deps --disable-pip -r requirements-audit.txt
