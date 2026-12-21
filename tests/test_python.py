@@ -689,6 +689,91 @@ def test_hard_max_entries_nan_guards_direct_thresholds_and_warm_state(
     assert int(exec_field) < (85 - 31)
 
 
+def _find_rust_cli_binary(repo_root: Path) -> Path | None:
+    bin_name = "kitsune.exe" if os.name == "nt" else "kitsune"
+    env_bin = os.environ.get("KITSUNE_CLI_BIN")
+    if env_bin:
+        env_path = Path(env_bin)
+        if env_path.is_file():
+            return env_path
+        checked = [str(env_path)]
+        if not env_path.is_absolute():
+            repo_rel = repo_root / env_path
+            if repo_rel.is_file():
+                return repo_rel
+            checked.append(str(repo_rel))
+        pytest.fail(f"KITSUNE_CLI_BIN={env_bin!r} not found (checked: {checked})")
+
+    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target_dir:
+        raw_target = Path(cargo_target_dir)
+        target_dir = (
+            raw_target
+            if raw_target.is_absolute() or raw_target.exists()
+            else repo_root / raw_target
+        )
+    else:
+        target_dir = repo_root / "target"
+
+    candidates = [
+        target_dir / "release" / bin_name,
+        target_dir / "ci" / bin_name,
+        target_dir / "debug" / bin_name,
+    ]
+    existing = [cand for cand in candidates if cand.is_file()]
+    if existing:
+        return max(existing, key=lambda p: p.stat().st_mtime_ns)
+
+    if os.environ.get("KITSUNE_REQUIRE_CLI_PARITY") == "1":
+        checked = [str(c) for c in candidates]
+        pytest.fail(
+            "Native Rust kitsune binary not found while "
+            f"KITSUNE_REQUIRE_CLI_PARITY=1 (checked: {checked})"
+        )
+    return None
+
+
+def test_find_rust_cli_binary_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_name = "kitsune.exe" if os.name == "nt" else "kitsune"
+    monkeypatch.delenv("KITSUNE_CLI_BIN", raising=False)
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    monkeypatch.delenv("KITSUNE_REQUIRE_CLI_PARITY", raising=False)
+
+    # 1. Picks the newest binary across release/ci/debug rather than a stale release
+    rel_bin = tmp_path / "target" / "release" / bin_name
+    ci_bin = tmp_path / "target" / "ci" / bin_name
+    dbg_bin = tmp_path / "target" / "debug" / bin_name
+    for p, mtime in ((rel_bin, 100), (ci_bin, 200), (dbg_bin, 300)):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+        os.utime(p, (mtime, mtime))
+    assert _find_rust_cli_binary(tmp_path) == dbg_bin
+
+    os.utime(ci_bin, (400, 400))
+    assert _find_rust_cli_binary(tmp_path) == ci_bin
+
+    # 2. Explicit KITSUNE_CLI_BIN fails fast instead of silently falling back
+    monkeypatch.setenv("KITSUNE_CLI_BIN", str(tmp_path / "nonexistent-kitsune"))
+    with pytest.raises(pytest.fail.Exception, match="KITSUNE_CLI_BIN"):
+        _find_rust_cli_binary(tmp_path)
+
+    # Relative KITSUNE_CLI_BIN resolves against repo_root when CWD differs
+    monkeypatch.chdir(tmp_path / "target")
+    monkeypatch.setenv("KITSUNE_CLI_BIN", str(Path("target") / "release" / bin_name))
+    assert _find_rust_cli_binary(tmp_path) == rel_bin
+
+    # 3. CARGO_TARGET_DIR is respected when KITSUNE_CLI_BIN is unset
+    monkeypatch.delenv("KITSUNE_CLI_BIN", raising=False)
+    custom_target = tmp_path / "custom-target"
+    custom_bin = custom_target / "debug" / bin_name
+    custom_bin.parent.mkdir(parents=True, exist_ok=True)
+    custom_bin.write_bytes(b"")
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(custom_target))
+    assert _find_rust_cli_binary(tmp_path) == custom_bin
+
+
 def test_rust_and_python_cli_exact_parity(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -735,26 +820,8 @@ def test_rust_and_python_cli_exact_parity(
 
     # 4. Byte-for-byte parity against native Rust `kitsune` binary when present
     repo_root = Path(__file__).resolve().parent.parent
-    bin_name = "kitsune.exe" if os.name == "nt" else "kitsune"
-    env_bin = os.environ.get("KITSUNE_CLI_BIN")
-    candidates: list[Path] = []
-    if env_bin:
-        candidates.append(Path(env_bin))
-    candidates.extend(
-        (
-            repo_root / "target" / "release" / bin_name,
-            repo_root / "target" / "ci" / bin_name,
-            repo_root / "target" / "debug" / bin_name,
-        )
-    )
-    rust_bin = next((cand for cand in candidates if cand.is_file()), None)
+    rust_bin = _find_rust_cli_binary(repo_root)
     if rust_bin is None:
-        if os.environ.get("KITSUNE_REQUIRE_CLI_PARITY") == "1":
-            checked = [str(c) for c in candidates]
-            pytest.fail(
-                "Native Rust kitsune binary not found while "
-                f"KITSUNE_REQUIRE_CLI_PARITY=1 (checked: {checked})"
-            )
         return
 
     # Version string parity
