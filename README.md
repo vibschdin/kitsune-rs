@@ -299,7 +299,7 @@ cargo build --release
 uv sync --no-install-project
 uv run --no-sync maturin develop --release
 uv run --no-sync pytest
-uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
+uv run --no-sync ruff check && uv run --no-sync ruff format --check
 uv run --no-sync ty check
 ```
 

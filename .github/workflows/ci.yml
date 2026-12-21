@@ -56,8 +56,8 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --locked --no-install-project --group ci --python "${PYTHON_PATH}"
-          uv run --no-sync ruff check .
-          uv run --no-sync ruff format --check .
+          uv run --no-sync ruff check
+          uv run --no-sync ruff format --check
           uv run --no-sync ty check
       - name: Build Rustdoc
         env:
