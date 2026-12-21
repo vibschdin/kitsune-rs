@@ -55,7 +55,7 @@ jobs:
           PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
         run: |
           set -euo pipefail
-          uv sync --locked --no-install-project --python "${PYTHON_PATH}"
+          uv sync --locked --no-install-project --group ci --python "${PYTHON_PATH}"
           uv run --no-sync ruff check .
           uv run --no-sync ruff format --check .
           uv run --no-sync ty check
@@ -70,14 +70,14 @@ jobs:
         run: |
           set -euo pipefail
           uv run --no-sync maturin sdist --out dist-sdist
-          uvx twine==7.0.0 check --strict dist-sdist/*
+          uv run --no-sync twine check --strict dist-sdist/*
           rm -rf dist-sdist
       - name: Lint GitHub Actions workflows
         shell: bash
         run: |
           set -euo pipefail
-          uvx --from actionlint-py==1.7.12.24 actionlint
-          uvx zizmor==1.33.1 --offline .github
+          uv run --no-sync actionlint
+          uv run --no-sync zizmor --offline .github
 
   msrv:
     name: MSRV Check (Rust 1.85)
@@ -148,15 +148,20 @@ jobs:
           PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
         with:
           command: build
-          args: --profile ci --locked --out dist -i python
+          args: --profile ci --locked --out dist -i "${{ steps.setup-python.outputs.python-path }}"
       - name: Build native kitsune CLI for parity tests
-        run: cargo build --locked --bin kitsune
+        run: cargo build --profile ci --locked --bin kitsune
       - name: Test abi3 wheel across Python 3.11-3.14
         shell: bash
         env:
           KITSUNE_REQUIRE_CLI_PARITY: "1"
         run: |
           set -euo pipefail
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            export KITSUNE_CLI_BIN="target/ci/kitsune.exe"
+          else
+            export KITSUNE_CLI_BIN="target/ci/kitsune"
+          fi
           for py in 3.11 3.12 3.13 3.14; do
             echo "::group::Testing Python ${py}"
             rm -rf .venv

@@ -9,6 +9,7 @@ on:
       - deny.toml
       - pyproject.toml
       - uv.lock
+      - .github/scripts/audit_uv_lock.py
       - .github/workflows/security.yml
   pull_request:
     paths:
@@ -17,6 +18,7 @@ on:
       - deny.toml
       - pyproject.toml
       - uv.lock
+      - .github/scripts/audit_uv_lock.py
       - .github/workflows/security.yml
   schedule:
     - cron: "0 3 * * 1"
@@ -58,12 +60,11 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - name: Audit locked Python dependencies
+      - name: Audit all locked Python dependencies
         shell: bash
         env:
           PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
         run: |
           set -euo pipefail
-          uv sync --locked --no-install-project --python "${PYTHON_PATH}"
-          uv pip freeze --python .venv > requirements-audit.txt
-          uvx pip-audit==2.10.1 --no-deps --disable-pip -r requirements-audit.txt
+          uv sync --locked --only-group audit --python "${PYTHON_PATH}"
+          uv run --no-sync python .github/scripts/audit_uv_lock.py

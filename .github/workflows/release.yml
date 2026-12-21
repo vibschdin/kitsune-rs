@@ -1,0 +1,849 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Release target(s) to build and optionally publish"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - github
+          - crates
+          - pypi
+      publish:
+        description: "Publish mode ('production' requires dispatching directly from a v* tag; 'none' runs a build-only dry run)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - testpypi
+          - production
+      allow_clobber:
+        description: "Allow overwriting assets on an existing published (non-draft) GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve & Validate Release Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      version_tag: ${{ steps.version.outputs.version_tag }}
+      run_github: ${{ steps.resolve.outputs.run_github }}
+      run_crates: ${{ steps.resolve.outputs.run_crates }}
+      run_pypi: ${{ steps.resolve.outputs.run_pypi }}
+      publish_github: ${{ steps.resolve.outputs.publish_github }}
+      publish_crates: ${{ steps.resolve.outputs.publish_crates }}
+      publish_pypi: ${{ steps.resolve.outputs.publish_pypi }}
+      publish_testpypi: ${{ steps.resolve.outputs.publish_testpypi }}
+    steps:
+      - name: Resolve release targets and publish mode
+        id: resolve
+        shell: bash
+        env:
+          INPUT_TARGET: ${{ inputs.target || 'all' }}
+          INPUT_PUBLISH: ${{ inputs.publish || 'none' }}
+        run: |
+          set -euo pipefail
+          release_tag=""
+          prerelease="false"
+          run_github="false"
+          run_crates="false"
+          run_pypi="false"
+          publish_github="false"
+          publish_crates="false"
+          publish_pypi="false"
+          publish_testpypi="false"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+            if [[ ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Tag '${release_tag}' must look like vX.Y.Z or vX.Y.Z-prerelease"
+              exit 1
+            fi
+            run_github="true"
+            publish_github="true"
+            if [[ "${release_tag}" == *-* ]]; then
+              prerelease="true"
+            else
+              run_crates="true"
+              run_pypi="true"
+              publish_crates="true"
+              publish_pypi="true"
+            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${INPUT_PUBLISH}" == "testpypi" && "${INPUT_TARGET}" != "pypi" && "${INPUT_TARGET}" != "all" ]]; then
+              echo "::error::publish=testpypi requires target=pypi or target=all (got target='${INPUT_TARGET}')"
+              exit 1
+            fi
+
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              release_tag="${GITHUB_REF_NAME}"
+              if [[ ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                echo "::error::Tag '${release_tag}' must look like vX.Y.Z or vX.Y.Z-prerelease"
+                exit 1
+              fi
+              if [[ "${release_tag}" == *-* ]]; then
+                prerelease="true"
+              fi
+            elif [[ "${INPUT_PUBLISH}" == "production" ]]; then
+              echo "::error::publish=production requires dispatching directly from a v* tag (Use workflow from -> Tags -> vX.Y.Z) so SLSA provenance and registry tags match (got '${GITHUB_REF}')"
+              exit 1
+            fi
+
+            if [[ "${INPUT_PUBLISH}" == "production" && "${prerelease}" == "true" && ( "${INPUT_TARGET}" == "crates" || "${INPUT_TARGET}" == "pypi" ) ]]; then
+              echo "::error::Publishing to crates.io or PyPI requires a stable v* tag without prerelease suffix (got '${release_tag}')"
+              exit 1
+            fi
+
+            if [[ "${INPUT_TARGET}" == "all" || "${INPUT_TARGET}" == "github" ]]; then
+              run_github="true"
+            fi
+            if [[ "${INPUT_TARGET}" == "crates" || ( "${INPUT_TARGET}" == "all" && "${prerelease}" != "true" ) ]]; then
+              run_crates="true"
+            fi
+            if [[ "${INPUT_TARGET}" == "pypi" || ( "${INPUT_TARGET}" == "all" && "${prerelease}" != "true" ) ]]; then
+              run_pypi="true"
+            fi
+
+            if [[ "${INPUT_PUBLISH}" == "production" ]]; then
+              publish_github="${run_github}"
+              if [[ "${prerelease}" != "true" ]]; then
+                publish_crates="${run_crates}"
+                publish_pypi="${run_pypi}"
+              fi
+            elif [[ "${INPUT_PUBLISH}" == "testpypi" ]]; then
+              publish_testpypi="${run_pypi}"
+            fi
+          fi
+
+          {
+            echo "release_tag=${release_tag}"
+            echo "prerelease=${prerelease}"
+            echo "run_github=${run_github}"
+            echo "run_crates=${run_crates}"
+            echo "run_pypi=${run_pypi}"
+            echo "publish_github=${publish_github}"
+            echo "publish_crates=${publish_crates}"
+            echo "publish_pypi=${publish_pypi}"
+            echo "publish_testpypi=${publish_testpypi}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            Cargo.toml
+
+      - name: Verify Cargo.toml version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          crate_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          version_tag="v${crate_version}"
+          echo "Detected Cargo.toml version: ${version_tag}"
+
+          if [[ -n "${RELEASE_TAG}" && "${version_tag}" != "${RELEASE_TAG}" ]]; then
+            echo "::error::Tag '${RELEASE_TAG}' does not match Cargo.toml version '${version_tag}'"
+            exit 1
+          fi
+
+          echo "version_tag=${version_tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Pre-flight check existing GitHub Release
+        if: steps.resolve.outputs.publish_github == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.resolve.outputs.release_tag }}
+          ALLOW_CLOBBER: ${{ inputs.allow_clobber || false }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            is_draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft)
+            if [[ "${is_draft}" != "true" && "${ALLOW_CLOBBER}" != "true" ]]; then
+              echo "::error::Published release '${TAG}' already exists. Re-run with allow_clobber=true to overwrite assets."
+              exit 1
+            fi
+          fi
+
+  verify-crate:
+    name: Verify & Dry-Run crates.io Package
+    needs: [prepare]
+    if: needs.prepare.outputs.run_crates == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Run full test suite
+        run: |
+          cargo test --locked
+          cargo test --locked --no-default-features
+      - name: Dry-run crates.io publish check
+        run: cargo publish --locked --dry-run
+
+  github-build:
+    name: Build CLI (${{ matrix.target }})
+    needs: [prepare]
+    if: needs.prepare.outputs.run_github == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-26.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+            macosx_deployment_target: "10.15"
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            macosx_deployment_target: "11.0"
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Build native kitsune CLI
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
+        run: cargo build --release --locked --bin kitsune --target "${TARGET}"
+
+      - name: Smoke test binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/kitsune"
+          "$bin" --version
+          "$bin" --help > /dev/null
+          "$bin" run .github/scripts/smoke_sample.tsv --fm-grace 2 --ad-grace 4 --max-ae 4 -o smoke.csv
+          line_count=$(wc -l < smoke.csv | tr -d ' ')
+          test "${line_count}" -eq 9
+          rm -f smoke.csv
+          if [[ "${TARGET}" == *"-linux-musl" ]]; then
+            file "$bin"
+            file "$bin" | grep -qi 'static'
+          fi
+
+      - name: Smoke test binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target/$env:TARGET/release/kitsune.exe"
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin run .github/scripts/smoke_sample.tsv --fm-grace 2 --ad-grace 4 --max-ae 4 -o smoke.csv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lines = @(Get-Content smoke.csv)
+          if ($lines.Count -ne 9) {
+            throw "Expected 9 CSV lines from CLI smoke test, got $($lines.Count)"
+          }
+          Remove-Item -Force smoke.csv
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          name="kitsune-rs-${VERSION_TAG}-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/release/kitsune" "dist/${name}/"
+          cp LICENSE README.md README_zh.md "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          rm -rf "dist/${name}"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "kitsune-rs-$env:VERSION_TAG-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/$env:TARGET/release/kitsune.exe" "dist/$name/"
+          Copy-Item LICENSE, README.md, README_zh.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          Remove-Item -Recurse -Force "dist/$name"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+          retention-days: 1
+          if-no-files-found: error
+
+  github-verify:
+    name: Verify GitHub Release Bundle & Checksums
+    needs: [prepare, github-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archives and generate SHA256SUMS
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          expected=(
+            "kitsune-rs-${VERSION_TAG}-x86_64-unknown-linux-musl.tar.gz"
+            "kitsune-rs-${VERSION_TAG}-aarch64-unknown-linux-musl.tar.gz"
+            "kitsune-rs-${VERSION_TAG}-x86_64-apple-darwin.tar.gz"
+            "kitsune-rs-${VERSION_TAG}-aarch64-apple-darwin.tar.gz"
+            "kitsune-rs-${VERSION_TAG}-x86_64-pc-windows-msvc.zip"
+            "kitsune-rs-${VERSION_TAG}-aarch64-pc-windows-msvc.zip"
+          )
+          for file in "${expected[@]}"; do
+            if [[ ! -f "${file}" ]]; then
+              echo "::error::Missing expected release archive: ${file}"
+              exit 1
+            fi
+          done
+          shopt -s nullglob
+          all_files=(*)
+          test "${#all_files[@]}" -eq "${#expected[@]}"
+          sha256sum "${expected[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error
+
+  pypi-linux:
+    name: Build PyPI manylinux (${{ matrix.platform.target }})
+    needs: [prepare]
+    if: needs.prepare.outputs.run_pypi == 'true'
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: ubuntu-latest
+            target: x86_64
+          - runner: ubuntu-26.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Build manylinux wheels
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --locked --out dist --find-interpreter
+          manylinux: "2_28"
+      - name: Smoke test manylinux wheel
+        shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          uv venv .smoke-venv --python "${PYTHON_PATH}"
+          uv pip install --python .smoke-venv --only-binary=:all: dist/*.whl
+          .smoke-venv/bin/kitsune --version
+          .smoke-venv/bin/python .github/scripts/smoke_test.py --label manylinux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-linux-${{ matrix.platform.target }}
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  pypi-musllinux:
+    name: Build PyPI musllinux (${{ matrix.platform.target }})
+    needs: [prepare]
+    if: needs.prepare.outputs.run_pypi == 'true'
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: ubuntu-latest
+            target: x86_64
+          - runner: ubuntu-26.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build musllinux wheels
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --locked --out dist --find-interpreter
+          manylinux: musllinux_1_2
+      - name: Smoke test musllinux wheel in Alpine container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i \
+            -v "${PWD}/dist:/dist:ro" \
+            -v "${PWD}/.github/scripts/smoke_test.py:/smoke_test.py:ro" \
+            python:3.12-alpine3.24@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89 sh -eux <<'SH'
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --no-cache-dir --only-binary=:all: /dist/*.whl
+          /tmp/smoke-venv/bin/kitsune --version
+          /tmp/smoke-venv/bin/python /smoke_test.py --label musllinux
+          SH
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-musllinux-${{ matrix.platform.target }}
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  pypi-windows:
+    name: Build PyPI Windows (${{ matrix.platform.target }})
+    needs: [prepare]
+    if: needs.prepare.outputs.run_pypi == 'true'
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: windows-latest
+            target: x64
+            python_arch: x64
+          - runner: windows-11-arm
+            target: aarch64
+            python_arch: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.platform.python_arch }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Build Windows abi3 wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        env:
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --locked --out dist -i "${{ steps.setup-python.outputs.python-path }}"
+      - name: Smoke test Windows wheel
+        shell: pwsh
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wheels = @(Get-Item dist\*.whl)
+          if ($wheels.Count -ne 1) {
+            throw "Expected exactly 1 wheel in dist/, found $($wheels.Count)"
+          }
+          uv venv .smoke-venv --python $env:PYTHON_PATH
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv pip install --python .smoke-venv --only-binary=:all: $wheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .smoke-venv\Scripts\kitsune.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .smoke-venv\Scripts\python.exe .github\scripts\smoke_test.py --label windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-windows-${{ matrix.platform.target }}
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  pypi-macos:
+    name: Build PyPI macOS (${{ matrix.platform.target }})
+    needs: [prepare]
+    if: needs.prepare.outputs.run_pypi == 'true'
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: macos-26-intel
+            target: x86_64
+            macosx_deployment_target: "10.15"
+          - runner: macos-latest
+            target: aarch64
+            macosx_deployment_target: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Build macOS abi3 wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.platform.macosx_deployment_target }}
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --locked --out dist -i "${{ steps.setup-python.outputs.python-path }}"
+      - name: Smoke test macOS wheel
+        shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          uv venv .smoke-venv --python "${PYTHON_PATH}"
+          uv pip install --python .smoke-venv --only-binary=:all: dist/*.whl
+          .smoke-venv/bin/kitsune --version
+          .smoke-venv/bin/python .github/scripts/smoke_test.py --label macos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-macos-${{ matrix.platform.target }}
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  pypi-sdist:
+    name: Build PyPI Source Distribution
+    needs: [prepare]
+    if: needs.prepare.outputs.run_pypi == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build source distribution
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-sdist
+          path: dist
+          retention-days: 1
+          if-no-files-found: error
+
+  pypi-verify:
+    name: Verify PyPI Wheels, Sdist & Metadata
+    needs: [pypi-linux, pypi-musllinux, pypi-windows, pypi-macos, pypi-sdist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            Cargo.toml
+            pyproject.toml
+            uv.lock
+            .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Validate package versions & metadata with twine check
+        shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ls -lh dist
+          uv sync --locked --only-group ci --python "${PYTHON_PATH}"
+          expected_version=$(uv run --no-sync python -c 'import tomllib; from packaging.version import Version; print(Version(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"]))')
+          echo "Expected Python package version: ${expected_version}"
+          expected_platforms=(
+            manylinux_2_28_x86_64
+            manylinux_2_28_aarch64
+            musllinux_1_2_x86_64
+            musllinux_1_2_aarch64
+            macosx_10_15_x86_64
+            macosx_11_0_arm64
+            win_amd64
+            win_arm64
+          )
+          for plat in "${expected_platforms[@]}"; do
+            matches=(dist/kitsune_rs-"${expected_version}"-cp311-abi3-*"${plat}".whl)
+            if [[ "${#matches[@]}" -ne 1 ]]; then
+              echo "::error::Expected exactly 1 abi3 wheel for version '${expected_version}' and platform '${plat}', found ${#matches[@]}"
+              exit 1
+            fi
+          done
+          sdists=(dist/kitsune_rs-"${expected_version}".tar.gz)
+          if [[ "${#sdists[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly 1 sdist archive for version '${expected_version}', found ${#sdists[@]}"
+            exit 1
+          fi
+          all_files=(dist/*)
+          if [[ "${#all_files[@]}" -ne 9 ]]; then
+            echo "::error::Expected exactly 9 distribution files in dist/, found ${#all_files[@]}"
+            exit 1
+          fi
+          uv run --no-sync twine check --strict dist/*
+      - name: Smoke test sdist build and import
+        shell: bash
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+          MATURIN_PEP517_ARGS: --locked
+        run: |
+          set -euo pipefail
+          uv venv .sdist-venv --python "${PYTHON_PATH}"
+          uv pip install --python .sdist-venv --only-binary=numpy dist/*.tar.gz
+          .sdist-venv/bin/kitsune --version
+          .sdist-venv/bin/python .github/scripts/smoke_test.py --label sdist
+      - name: Upload verified PyPI bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-bundle
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error
+
+  publish-github:
+    name: Publish GitHub Release
+    needs: [prepare, verify-crate, github-verify, pypi-verify]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish_github == 'true' &&
+      needs.github-verify.result == 'success' &&
+      (needs.prepare.outputs.run_crates != 'true' || needs.verify-crate.result == 'success') &&
+      (needs.prepare.outputs.run_pypi != 'true' || needs.pypi-verify.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: github-release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Verify release overwrite guard
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+          ALLOW_CLOBBER: ${{ inputs.allow_clobber || false }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            is_draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft)
+            if [[ "${is_draft}" != "true" && "${ALLOW_CLOBBER}" != "true" ]]; then
+              echo "::error::Published release '${TAG}' already exists. Re-run with allow_clobber=true to overwrite assets."
+              exit 1
+            fi
+          fi
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            is_draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft)
+            gh release upload "${TAG}" dist/* --clobber
+            if [[ "${is_draft}" == "true" ]]; then
+              # Publish the existing draft release once verified assets are attached
+              # so downstream cargo-binstall downloads resolve immediately.
+              edit_args=(--draft=false)
+              if [[ "${PRERELEASE}" == "true" ]]; then
+                edit_args+=(--prerelease)
+              fi
+              gh release edit "${TAG}" "${edit_args[@]}"
+            fi
+          else
+            args=(
+              "${TAG}"
+              dist/*
+              --verify-tag
+              --title "${TAG}"
+              --generate-notes
+            )
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
+          fi
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [prepare, verify-crate, github-verify, pypi-verify, publish-github]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish_crates == 'true' &&
+      needs.verify-crate.result == 'success' &&
+      (needs.prepare.outputs.run_github != 'true' || needs.github-verify.result == 'success') &&
+      (needs.prepare.outputs.run_pypi != 'true' || needs.pypi-verify.result == 'success') &&
+      (needs.prepare.outputs.publish_github != 'true' || needs.publish-github.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Authenticate with crates.io Trusted Publishing
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: [prepare, verify-crate, github-verify, pypi-verify]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish_testpypi == 'true' &&
+      needs.pypi-verify.result == 'success' &&
+      (needs.prepare.outputs.run_crates != 'true' || needs.verify-crate.result == 'success') &&
+      (needs.prepare.outputs.run_github != 'true' || needs.github-verify.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypi-bundle
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [prepare, verify-crate, github-verify, pypi-verify]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish_pypi == 'true' &&
+      needs.pypi-verify.result == 'success' &&
+      (needs.prepare.outputs.run_crates != 'true' || needs.verify-crate.result == 'success') &&
+      (needs.prepare.outputs.run_github != 'true' || needs.github-verify.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypi-bundle
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

@@ -743,6 +743,7 @@ def test_rust_and_python_cli_exact_parity(
     candidates.extend(
         (
             repo_root / "target" / "release" / bin_name,
+            repo_root / "target" / "ci" / bin_name,
             repo_root / "target" / "debug" / bin_name,
         )
     )
