@@ -44,10 +44,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: System :: Networking :: Monitoring",
 ]
-dependencies = ["numpy>=1.22"]
-
-[project.optional-dependencies]
-dev = ["maturin>=1.8.3,<2.0", "pytest>=8.0", "ruff>=0.8", "ty>=1.5.0"]
+dependencies = ["numpy>=1.24"]
 
 [dependency-groups]
 dev = ["maturin>=1.8.3,<2.0", "pytest>=8.0", "ruff>=0.8", "ty>=1.5.0"]

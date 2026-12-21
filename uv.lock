@@ -472,14 +472,6 @@ dependencies = [
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 
-[package.optional-dependencies]
-dev = [
-    { name = "maturin" },
-    { name = "pytest" },
-    { name = "ruff" },
-    { name = "ty" },
-]
-
 [package.dev-dependencies]
 audit = [
     { name = "pip-audit" },
@@ -497,14 +489,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.8.3,<2.0" },
-    { name = "numpy", specifier = ">=1.22" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
-    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
-    { name = "ty", marker = "extra == 'dev'", specifier = ">=1.5.0" },
-]
-provides-extras = ["dev"]
+requires-dist = [{ name = "numpy", specifier = ">=1.24" }]
 
 [package.metadata.requires-dev]
 audit = [{ name = "pip-audit", specifier = ">=2.10.1" }]
