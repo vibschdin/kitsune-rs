@@ -11,8 +11,8 @@
 **[Kitsune](https://github.com/ymirsky/Kitsune-py)** 的高性能纯 Rust 实现 —— 基于自编码器集成（**AfterImage** 增量特征提取 + **KitNET** 无监督异常检测）的轻量级在线网络入侵检测系统（NIDS），源自 **NDSS 2018** 论文：
 
 > Yisroel Mirsky, Tomer Doitshman, Yuval Elovici, and Asaf Shabtai,
-> _"Kitsune: An Ensemble of Autoencoders for Online Network Intrusion Detection"_,
-> Network and Distributed System Security Symposium (NDSS'18).
+> "Kitsune: An Ensemble of Autoencoders for Online Network Intrusion Detection,"
+> in _Proceedings of the 25th Annual Network and Distributed System Security Symposium (NDSS)_, 2018.
 
 `kitsune-rs` 提供三种使用形态：
 
@@ -310,10 +310,14 @@ uv run --no-sync ty check
 
 ```bibtex
 @inproceedings{mirsky2018kitsune,
-  title={Kitsune: An Ensemble of Autoencoders for Online Network Intrusion Detection},
-  author={Mirsky, Yisroel and Doitshman, Tomer and Elovici, Yuval and Shabtai, Asaf},
-  booktitle={Network and Distributed System Security Symposium (NDSS)},
-  year={2018}
+  author    = {Mirsky, Yisroel and Doitshman, Tomer and Elovici, Yuval and Shabtai, Asaf},
+  title     = {{Kitsune}: An Ensemble of Autoencoders for Online Network Intrusion Detection},
+  booktitle = {Proceedings of the 25th Annual Network and Distributed System Security Symposium ({NDSS})},
+  year      = {2018},
+  month     = feb,
+  address   = {San Diego, CA, USA},
+  publisher = {Internet Society},
+  doi       = {10.14722/ndss.2018.23204}
 }
 ```
 

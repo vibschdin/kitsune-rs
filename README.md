@@ -11,8 +11,8 @@
 A high-performance, pure-Rust implementation of **[Kitsune](https://github.com/ymirsky/Kitsune-py)** — an online, unsupervised Network Intrusion Detection System (NIDS) based on an ensemble of autoencoders (**AfterImage** + **KitNET**), originally presented at **NDSS 2018**:
 
 > Yisroel Mirsky, Tomer Doitshman, Yuval Elovici, and Asaf Shabtai,
-> _"Kitsune: An Ensemble of Autoencoders for Online Network Intrusion Detection"_,
-> Network and Distributed System Security Symposium (NDSS'18).
+> "Kitsune: An Ensemble of Autoencoders for Online Network Intrusion Detection,"
+> in _Proceedings of the 25th Annual Network and Distributed System Security Symposium (NDSS)_, 2018.
 
 `kitsune-rs` can be used in three ways:
 
@@ -311,10 +311,14 @@ If you use Kitsune, AfterImage, or KitNET in academic research, please cite the 
 
 ```bibtex
 @inproceedings{mirsky2018kitsune,
-  title={Kitsune: An Ensemble of Autoencoders for Online Network Intrusion Detection},
-  author={Mirsky, Yisroel and Doitshman, Tomer and Elovici, Yuval and Shabtai, Asaf},
-  booktitle={Network and Distributed System Security Symposium (NDSS)},
-  year={2018}
+  author    = {Mirsky, Yisroel and Doitshman, Tomer and Elovici, Yuval and Shabtai, Asaf},
+  title     = {{Kitsune}: An Ensemble of Autoencoders for Online Network Intrusion Detection},
+  booktitle = {Proceedings of the 25th Annual Network and Distributed System Security Symposium ({NDSS})},
+  year      = {2018},
+  month     = feb,
+  address   = {San Diego, CA, USA},
+  publisher = {Internet Society},
+  doi       = {10.14722/ndss.2018.23204}
 }
 ```
 
