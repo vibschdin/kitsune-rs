@@ -77,13 +77,12 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          enable-cache: false
       - name: Build manylinux wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist --find-interpreter
-          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
           manylinux: "2_28"
       - name: Smoke test manylinux wheel
         shell: bash
@@ -123,7 +122,6 @@ jobs:
         with:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist --find-interpreter
-          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
           manylinux: musllinux_1_2
       - name: Smoke test musllinux wheel in Alpine container
         shell: bash
@@ -170,7 +168,7 @@ jobs:
           architecture: ${{ matrix.platform.python_arch }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          enable-cache: false
       - name: Build Windows abi3 wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         env:
@@ -178,7 +176,6 @@ jobs:
         with:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist -i python
-          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Smoke test Windows wheel
         shell: pwsh
         env:
@@ -228,7 +225,7 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          enable-cache: false
       - name: Build macOS abi3 wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         env:
@@ -237,7 +234,6 @@ jobs:
         with:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist -i "${{ steps.setup-python.outputs.python-path }}"
-          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Smoke test macOS wheel
         shell: bash
         env:
@@ -303,10 +299,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          key: sdist-verify
       - name: Validate package metadata with twine check
         shell: bash
         run: |
