@@ -6,6 +6,7 @@
 [![Crates.io](https://img.shields.io/crates/v/kitsune-rs.svg)](https://crates.io/crates/kitsune-rs)
 [![Docs.rs](https://docs.rs/kitsune-rs/badge.svg)](https://docs.rs/kitsune-rs)
 [![PyPI](https://img.shields.io/pypi/v/kitsune-rs.svg)](https://pypi.org/project/kitsune-rs/)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vibschdin/kitsune-rs/blob/main/examples/quickstart.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vibschdin/kitsune-rs/blob/main/LICENSE)
 
 **[Kitsune](https://github.com/ymirsky/Kitsune-py)** 的高性能纯 Rust 实现 —— 基于自编码器集成（**AfterImage** 增量特征提取 + **KitNET** 无监督异常检测）的轻量级在线网络入侵检测系统（NIDS），源自 **NDSS 2018** 论文：
@@ -142,6 +143,8 @@ cargo install kitsune-rs
 ## 快速上手
 
 ### 1. Python 使用示例
+
+> 可直接在浏览器中在线运行完整示例（Mirai 76.4 万包端到端检测、NDSS'18 指标与可视化）：[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vibschdin/kitsune-rs/blob/main/examples/quickstart.ipynb)
 
 #### 高性能批处理模式（推荐）
 

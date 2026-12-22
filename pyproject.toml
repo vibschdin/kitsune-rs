@@ -83,3 +83,9 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 "python/kitsune_rs/__init__.py" = ["N801", "N802", "N803", "N816"]
 "python/kitsune_rs/_kitsune_rs.pyi" = ["N802", "N803"]
 "tests/*" = ["N806"]
+
+[[tool.ty.overrides]]
+include = ["examples/quickstart.ipynb"]
+
+[tool.ty.overrides.rules]
+import-not-found = "ignore"

@@ -6,6 +6,7 @@
 [![Crates.io](https://img.shields.io/crates/v/kitsune-rs.svg)](https://crates.io/crates/kitsune-rs)
 [![Docs.rs](https://docs.rs/kitsune-rs/badge.svg)](https://docs.rs/kitsune-rs)
 [![PyPI](https://img.shields.io/pypi/v/kitsune-rs.svg)](https://pypi.org/project/kitsune-rs/)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vibschdin/kitsune-rs/blob/main/examples/quickstart.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/vibschdin/kitsune-rs/blob/main/LICENSE)
 
 A high-performance, pure-Rust implementation of **[Kitsune](https://github.com/ymirsky/Kitsune-py)** — an online, unsupervised Network Intrusion Detection System (NIDS) based on an ensemble of autoencoders (**AfterImage** + **KitNET**), originally presented at **NDSS 2018**:
@@ -142,6 +143,8 @@ cargo install kitsune-rs
 ## Quick Start
 
 ### 1. Python Usage
+
+> Try it interactively in your browser (Mirai 764k packets end-to-end, NDSS'18 metrics & plots): [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vibschdin/kitsune-rs/blob/main/examples/quickstart.ipynb)
 
 #### High-Performance Batch Mode (Recommended)
 
