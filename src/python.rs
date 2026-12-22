@@ -1528,17 +1528,71 @@ impl PyKitsune {
 }
 
 #[cfg(feature = "cli")]
+#[derive(Clone, Default)]
+struct CliInterruptState {
+    err: std::sync::Arc<std::sync::Mutex<Option<PyErr>>>,
+}
+
+#[cfg(feature = "cli")]
+impl CliInterruptState {
+    fn is_interrupted(&self) -> bool {
+        self.err.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    fn record_err(&self, py_err: PyErr) {
+        let mut slot = self.err.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(py_err);
+        }
+    }
+
+    fn take_err(&self) -> Option<PyErr> {
+        self.err.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn check_signals(&self) -> bool {
+        if self.is_interrupted() {
+            return true;
+        }
+        Python::attach(|py| match py.check_signals() {
+            Ok(()) => false,
+            Err(err) => {
+                self.record_err(err);
+                true
+            }
+        })
+    }
+
+    fn map_py_io_err(&self, py: Python<'_>, err: PyErr) -> io::Error {
+        if err.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py) {
+            self.record_err(err);
+            return io::Error::other("interrupted");
+        }
+        if err.is_instance_of::<pyo3::exceptions::PyBrokenPipeError>(py) {
+            return io::Error::new(io::ErrorKind::BrokenPipe, err.to_string());
+        }
+        if let Err(sig_err) = py.check_signals() {
+            self.record_err(sig_err);
+            return io::Error::other("interrupted");
+        }
+        io::Error::other(err.to_string())
+    }
+}
+
+#[cfg(feature = "cli")]
 struct PyTextWriter {
     stream: Py<PyAny>,
     pending: Vec<u8>,
+    interrupt: CliInterruptState,
 }
 
 #[cfg(feature = "cli")]
 impl PyTextWriter {
-    fn new(stream: Py<PyAny>) -> Self {
+    fn new(stream: Py<PyAny>, interrupt: CliInterruptState) -> Self {
         Self {
             stream,
             pending: Vec::new(),
+            interrupt,
         }
     }
 
@@ -1551,7 +1605,7 @@ impl PyTextWriter {
                 .bind(py)
                 .call_method1("write", (text,))
                 .map(|_| ())
-                .map_err(|e| io::Error::other(e.to_string()))
+                .map_err(|e| self.interrupt.map_py_io_err(py, e))
         })
     }
 }
@@ -1563,35 +1617,22 @@ impl Write for PyTextWriter {
             return Ok(0);
         }
         if self.pending.is_empty() {
-            match std::str::from_utf8(buf) {
-                Ok(s) => {
-                    self.write_str_to_py(s)?;
-                    return Ok(buf.len());
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        if let Ok(valid) = std::str::from_utf8(&buf[..valid_up_to]) {
-                            self.write_str_to_py(valid)?;
-                        }
-                    }
-                    if err.error_len().is_none() {
-                        self.pending.extend_from_slice(&buf[valid_up_to..]);
-                        return Ok(buf.len());
-                    }
-                    let rest = String::from_utf8_lossy(&buf[valid_up_to..]);
-                    self.write_str_to_py(&rest)?;
-                    return Ok(buf.len());
-                }
+            if let Ok(s) = std::str::from_utf8(buf) {
+                self.write_str_to_py(s)?;
+                return Ok(buf.len());
             }
         }
 
         self.pending.extend_from_slice(buf);
         let mut consumed = 0usize;
+        let mut result = Ok(buf.len());
         while consumed < self.pending.len() {
             match std::str::from_utf8(&self.pending[consumed..]) {
                 Ok(s) => {
-                    self.write_str_to_py(s)?;
+                    if let Err(e) = self.write_str_to_py(s) {
+                        result = Err(e);
+                        break;
+                    }
                     consumed = self.pending.len();
                 }
                 Err(err) => {
@@ -1600,12 +1641,18 @@ impl Write for PyTextWriter {
                         if let Ok(valid) =
                             std::str::from_utf8(&self.pending[consumed..consumed + valid_up_to])
                         {
-                            self.write_str_to_py(valid)?;
+                            if let Err(e) = self.write_str_to_py(valid) {
+                                result = Err(e);
+                                break;
+                            }
                         }
                         consumed += valid_up_to;
                     }
                     if let Some(invalid_len) = err.error_len() {
-                        self.write_str_to_py("\u{FFFD}")?;
+                        if let Err(e) = self.write_str_to_py("\u{FFFD}") {
+                            result = Err(e);
+                            break;
+                        }
                         consumed += invalid_len;
                     } else {
                         break;
@@ -1616,7 +1663,7 @@ impl Write for PyTextWriter {
         if consumed > 0 {
             self.pending.drain(..consumed);
         }
-        Ok(buf.len())
+        result
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1631,7 +1678,7 @@ impl Write for PyTextWriter {
                 bound
                     .call_method0("flush")
                     .map(|_| ())
-                    .map_err(|e| io::Error::other(e.to_string()))
+                    .map_err(|e| self.interrupt.map_py_io_err(py, e))
             } else {
                 Ok(())
             }
@@ -1641,8 +1688,8 @@ impl Write for PyTextWriter {
 
 #[cfg(feature = "cli")]
 enum CliWriter {
-    NativeStdout(io::Stdout),
-    NativeStderr(io::Stderr),
+    NativeStdout(io::Stdout, CliInterruptState),
+    NativeStderr(io::Stderr, CliInterruptState),
     Python(PyTextWriter),
     Sink(io::Sink),
 }
@@ -1651,8 +1698,28 @@ enum CliWriter {
 impl Write for CliWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::NativeStdout(w) => w.write(buf),
-            Self::NativeStderr(w) => w.write(buf),
+            Self::NativeStdout(w, interrupt) => loop {
+                match w.write(buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        if interrupt.check_signals() {
+                            return Err(io::Error::other("interrupted"));
+                        }
+                        continue;
+                    }
+                    other => return other,
+                }
+            },
+            Self::NativeStderr(w, interrupt) => loop {
+                match w.write(buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        if interrupt.check_signals() {
+                            return Err(io::Error::other("interrupted"));
+                        }
+                        continue;
+                    }
+                    other => return other,
+                }
+            },
             Self::Python(w) => w.write(buf),
             Self::Sink(w) => w.write(buf),
         }
@@ -1660,8 +1727,28 @@ impl Write for CliWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::NativeStdout(w) => w.flush(),
-            Self::NativeStderr(w) => w.flush(),
+            Self::NativeStdout(w, interrupt) => loop {
+                match w.flush() {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        if interrupt.check_signals() {
+                            return Err(io::Error::other("interrupted"));
+                        }
+                        continue;
+                    }
+                    other => return other,
+                }
+            },
+            Self::NativeStderr(w, interrupt) => loop {
+                match w.flush() {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        if interrupt.check_signals() {
+                            return Err(io::Error::other("interrupted"));
+                        }
+                        continue;
+                    }
+                    other => return other,
+                }
+            },
             Self::Python(w) => w.flush(),
             Self::Sink(w) => w.flush(),
         }
@@ -1674,16 +1761,18 @@ struct PyByteReader {
     is_binary: bool,
     buf: Vec<u8>,
     pos: usize,
+    interrupt: CliInterruptState,
 }
 
 #[cfg(feature = "cli")]
 impl PyByteReader {
-    fn new(stream: Py<PyAny>, is_binary: bool) -> Self {
+    fn new(stream: Py<PyAny>, is_binary: bool, interrupt: CliInterruptState) -> Self {
         Self {
             stream,
             is_binary,
             buf: Vec::new(),
             pos: 0,
+            interrupt,
         }
     }
 }
@@ -1708,16 +1797,16 @@ impl Read for PyByteReader {
             let bound = self.stream.bind(py);
             let data = bound
                 .call_method1("read", (to_read,))
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .map_err(|e| self.interrupt.map_py_io_err(py, e))?;
             if self.is_binary {
                 data.extract::<Vec<u8>>()
-                    .map_err(|e| io::Error::other(e.to_string()))
+                    .map_err(|e| self.interrupt.map_py_io_err(py, e))
             } else if let Ok(bytes) = data.extract::<Vec<u8>>() {
                 Ok(bytes)
             } else {
                 let s = data
                     .extract::<String>()
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    .map_err(|e| self.interrupt.map_py_io_err(py, e))?;
                 Ok(s.into_bytes())
             }
         })?;
@@ -1737,7 +1826,7 @@ impl Read for PyByteReader {
 
 #[cfg(feature = "cli")]
 enum CliReader {
-    NativeStdin(io::Stdin),
+    NativeStdin(io::Stdin, CliInterruptState),
     Python(PyByteReader),
     Empty(io::Empty),
 }
@@ -1746,7 +1835,20 @@ enum CliReader {
 impl Read for CliReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::NativeStdin(r) => r.read(buf),
+            Self::NativeStdin(r, interrupt) => loop {
+                if interrupt.check_signals() {
+                    return Err(io::Error::other("interrupted"));
+                }
+                match r.read(buf) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        if interrupt.check_signals() {
+                            return Err(io::Error::other("interrupted"));
+                        }
+                        continue;
+                    }
+                    other => return other,
+                }
+            },
             Self::Python(r) => r.read(buf),
             Self::Empty(r) => r.read(buf),
         }
@@ -1759,6 +1861,7 @@ fn build_cli_writer(
     attr: &str,
     orig_attr: &str,
     is_stdout: bool,
+    interrupt: CliInterruptState,
 ) -> PyResult<CliWriter> {
     let sys = py.import("sys")?;
     let stream = sys.getattr(attr)?;
@@ -1769,16 +1872,19 @@ fn build_cli_writer(
     if stream.is(&orig) {
         let _ = stream.call_method0("flush");
         return Ok(if is_stdout {
-            CliWriter::NativeStdout(io::stdout())
+            CliWriter::NativeStdout(io::stdout(), interrupt)
         } else {
-            CliWriter::NativeStderr(io::stderr())
+            CliWriter::NativeStderr(io::stderr(), interrupt)
         });
     }
-    Ok(CliWriter::Python(PyTextWriter::new(stream.unbind())))
+    Ok(CliWriter::Python(PyTextWriter::new(
+        stream.unbind(),
+        interrupt,
+    )))
 }
 
 #[cfg(feature = "cli")]
-fn build_cli_reader(py: Python<'_>) -> PyResult<CliReader> {
+fn build_cli_reader(py: Python<'_>, interrupt: CliInterruptState) -> PyResult<CliReader> {
     let sys = py.import("sys")?;
     let stream = sys.getattr("stdin")?;
     if stream.is_none() {
@@ -1786,39 +1892,39 @@ fn build_cli_reader(py: Python<'_>) -> PyResult<CliReader> {
     }
     let orig = sys.getattr("__stdin__")?;
     if stream.is(&orig) {
-        return Ok(CliReader::NativeStdin(io::stdin()));
+        return Ok(CliReader::NativeStdin(io::stdin(), interrupt));
     }
     if let Ok(buffer) = stream.getattr("buffer") {
         if !buffer.is_none() {
-            return Ok(CliReader::Python(PyByteReader::new(buffer.unbind(), true)));
+            return Ok(CliReader::Python(PyByteReader::new(
+                buffer.unbind(),
+                true,
+                interrupt,
+            )));
         }
     }
-    Ok(CliReader::Python(PyByteReader::new(stream.unbind(), false)))
+    Ok(CliReader::Python(PyByteReader::new(
+        stream.unbind(),
+        false,
+        interrupt,
+    )))
 }
 
 /// Runs the shared native Rust `kitsune` CLI with the given arguments (excluding `argv[0]`).
 #[cfg(feature = "cli")]
 #[pyfunction]
-fn _run_cli(py: Python<'_>, argv: Vec<String>) -> PyResult<i32> {
-    let mut stdin = build_cli_reader(py)?;
-    let mut stdout = build_cli_writer(py, "stdout", "__stdout__", true)?;
-    let mut stderr = build_cli_writer(py, "stderr", "__stderr__", false)?;
+fn _run_cli(py: Python<'_>, argv: Vec<std::ffi::OsString>) -> PyResult<i32> {
+    let interrupt = CliInterruptState::default();
+    let mut stdin = build_cli_reader(py, interrupt.clone())?;
+    let mut stdout = build_cli_writer(py, "stdout", "__stdout__", true, interrupt.clone())?;
+    let mut stderr = build_cli_writer(py, "stderr", "__stderr__", false, interrupt.clone())?;
 
     let mut full_args = Vec::with_capacity(argv.len() + 1);
     full_args.push(std::ffi::OsString::from("kitsune"));
-    full_args.extend(argv.into_iter().map(std::ffi::OsString::from));
+    full_args.extend(argv);
 
-    let mut interrupt_err: Option<PyErr> = None;
     let outcome = py.detach(|| {
-        let mut check_interrupt = || {
-            Python::attach(|py| match py.check_signals() {
-                Ok(()) => false,
-                Err(err) => {
-                    interrupt_err = Some(err);
-                    true
-                }
-            })
-        };
+        let mut check_interrupt = || interrupt.check_signals();
         crate::cli::run_with_io(
             full_args,
             &mut stdin,
@@ -1828,10 +1934,7 @@ fn _run_cli(py: Python<'_>, argv: Vec<String>) -> PyResult<i32> {
         )
     });
 
-    let _ = stdout.flush();
-    let _ = stderr.flush();
-
-    if let Some(err) = interrupt_err {
+    if let Some(err) = interrupt.take_err() {
         return Err(err);
     }
     match outcome {

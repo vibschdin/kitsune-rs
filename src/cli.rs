@@ -410,6 +410,16 @@ where
             let _ = stderr.flush();
             CliOutcome::Interrupted
         }
+        Err(CliRunError::Kitsune(_)) if check_interrupt() => {
+            let _ = stderr.flush();
+            CliOutcome::Interrupted
+        }
+        Err(CliRunError::Kitsune(KitsuneError::Io(ref err)))
+            if err.kind() == io::ErrorKind::BrokenPipe =>
+        {
+            let _ = stderr.flush();
+            CliOutcome::Exit(0)
+        }
         Err(CliRunError::Kitsune(err)) => {
             let _ = writeln!(stderr, "error: {err}");
             let _ = stderr.flush();
@@ -715,7 +725,7 @@ fn execute_pipeline<R: BufRead>(
     let mut iter_count = 0usize;
 
     loop {
-        if (iter_count & 4095) == 0 && check_interrupt() {
+        if (iter_count & 255) == 0 && check_interrupt() {
             if let Some(mut w) = csv_writer {
                 let _ = w.flush();
             }
@@ -724,7 +734,18 @@ fn execute_pipeline<R: BufRead>(
         iter_count += 1;
 
         let was_executing = kitsune.anom_detector().phase() == KitNetPhase::Executing;
-        let Some(rmse) = kitsune.proc_next_packet()? else {
+        let Some(rmse) = (match kitsune.proc_next_packet() {
+            Ok(v) => v,
+            Err(err) => {
+                if check_interrupt() {
+                    if let Some(mut w) = csv_writer {
+                        let _ = w.flush();
+                    }
+                    return Err(CliRunError::Interrupted);
+                }
+                return Err(err.into());
+            }
+        }) else {
             break;
         };
         let idx = kitsune.packets_processed();
@@ -910,13 +931,21 @@ fn write_extracted_features_to<R: BufRead, W: Write>(
     let mut scratch = String::with_capacity(32);
     let mut row_idx = 0usize;
     loop {
-        if (row_idx & 4095) == 0 && check_interrupt() {
+        if (row_idx & 255) == 0 && check_interrupt() {
             let _ = writer.flush();
             return Err(CliRunError::Interrupted);
         }
         row_idx += 1;
-        if !fe.next_vector_into(&mut buf)? {
-            break;
+        match fe.next_vector_into(&mut buf) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => {
+                if check_interrupt() {
+                    let _ = writer.flush();
+                    return Err(CliRunError::Interrupted);
+                }
+                return Err(err.into());
+            }
         }
         for (i, &val) in buf.iter().enumerate() {
             if i > 0 {

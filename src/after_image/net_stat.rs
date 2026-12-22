@@ -844,11 +844,22 @@ impl NetStat {
                 )));
             }
         }
-        self.ht_mi.validate()?;
-        self.ht_src.validate()?;
-        self.ht_h.validate()?;
-        self.ht_jit.validate()?;
-        self.ht_hp.validate()?;
+        for (name, db) in [
+            ("ht_mi", &self.ht_mi),
+            ("ht_src", &self.ht_src),
+            ("ht_h", &self.ht_h),
+            ("ht_jit", &self.ht_jit),
+            ("ht_hp", &self.ht_hp),
+        ] {
+            if db.mode() != self.mode {
+                return Err(KitsuneError::InvalidParameter(format!(
+                    "NetStat deserialized {name} mode ({}) does not match NetStat mode ({})",
+                    db.mode().as_str(),
+                    self.mode.as_str()
+                )));
+            }
+            db.validate()?;
+        }
         Ok(())
     }
 }

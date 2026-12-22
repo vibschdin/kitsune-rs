@@ -65,6 +65,16 @@ impl CorClust {
                 "CorClust deserialized state has inconsistent buffer dimensions".into(),
             ));
         }
+        if let Some((idx, &bad)) = self
+            .c_rs
+            .iter()
+            .enumerate()
+            .find(|(_, &v)| !v.is_finite() || v < 0.0)
+        {
+            return Err(KitsuneError::InvalidParameter(format!(
+                "CorClust deserialized c_rs[{idx}] must be finite and non-negative, got {bad}"
+            )));
+        }
         Ok(())
     }
 

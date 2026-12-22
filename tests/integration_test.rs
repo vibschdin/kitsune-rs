@@ -1723,5 +1723,144 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
         let mut val: serde_json::Value = serde_json::from_str(&kn_json).unwrap();
         val["ensemble_layer"][0]["norm_min"][0] = serde_json::Value::Null;
         assert!(KitNET::from_json(&val.to_string()).is_err());
+
+        // Corrupted CorClust with negative c_rs must be rejected
+        let mut kn_bad_crs: serde_json::Value = serde_json::from_str(&kn_json).unwrap();
+        kn_bad_crs["fm"]["c_rs"][0] = serde_json::json!(-1.0);
+        assert!(KitNET::from_json(&kn_bad_crs.to_string()).is_err());
+
+        // Corrupted NetStat: sub-table mode mismatch, duplicate free_stats, asymmetric cov back-ref
+        let mut ns_val: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
+        ns_val["ht_mi"]["mode"] = serde_json::json!("Paper");
+        assert!(NetStat::from_json(&ns_val.to_string()).is_err());
+
+        let mut ns_dup_free: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
+        ns_dup_free["ht_mi"]["stats"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::Value::Null);
+        let null_idx = ns_dup_free["ht_mi"]["stats"].as_array().unwrap().len() - 1;
+        ns_dup_free["ht_mi"]["free_stats"] = serde_json::json!([null_idx, null_idx]);
+        assert!(NetStat::from_json(&ns_dup_free.to_string()).is_err());
+
+        let mut ns_asym_cov: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
+        ns_asym_cov["ht_h"]["stats"][0]["covs"] = serde_json::json!([]);
+        assert!(NetStat::from_json(&ns_asym_cov.to_string()).is_err());
+    }
+}
+
+#[test]
+fn test_streaming_short_read_auto_detection_and_broken_pipe() {
+    use std::io::{self, BufReader, Read};
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(self.step).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let mac_a = [0x00, 0x10, 0x20, 0x30, 0x40, 0x50];
+    let mac_b = [0x00, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0];
+    let frame = build_ipv4_tcp_frame(mac_a, mac_b, [10, 0, 0, 2], [10, 0, 0, 1], 50000, 443, 32);
+
+    // 1. 2-byte chunked PCAP stream
+    let pcap = encode_pcap(&[(1_700_000_000.5, frame.clone())]);
+    let mut src_pcap = PacketSource::from_buf_read_auto(
+        BufReader::new(ChunkedReader {
+            data: &pcap,
+            pos: 0,
+            step: 2,
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(src_pcap.format(), CaptureFormat::Pcap);
+    let mut rec = PacketRecord::with_capacity();
+    assert!(src_pcap.next_packet_into(&mut rec).unwrap());
+    assert_eq!(rec.src_ip, "10.0.0.2");
+    assert_eq!(rec.dst_proto, "443");
+    assert!(!src_pcap.next_packet_into(&mut rec).unwrap());
+
+    // 2. 1-byte chunked PCAPNG stream
+    let pcapng = encode_pcapng(&[(1_700_000_000.5, frame)]);
+    let mut src_ng = PacketSource::from_buf_read_auto(
+        BufReader::new(ChunkedReader {
+            data: &pcapng,
+            pos: 0,
+            step: 1,
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(src_ng.format(), CaptureFormat::PcapNg);
+    assert!(src_ng.next_packet_into(&mut rec).unwrap());
+    assert_eq!(rec.src_ip, "10.0.0.2");
+    assert!(!src_ng.next_packet_into(&mut rec).unwrap());
+
+    // 3. 2-byte chunked TSV stream (no extension, auto-detected via header prefix)
+    let tsv = "\
+frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst
+1700000000.5\t86\t00:10:20:30:40:50\t00:a0:b0:c0:d0:e0\t10.0.0.2\t10.0.0.1\t50000\t443\t\t\t\t\t\t\t\t\t\t\t
+";
+    let mut src_tsv = PacketSource::from_buf_read_auto(
+        BufReader::new(ChunkedReader {
+            data: tsv.as_bytes(),
+            pos: 0,
+            step: 2,
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(src_tsv.format(), CaptureFormat::Tsv);
+    assert!(src_tsv.next_packet_into(&mut rec).unwrap());
+    assert_eq!(rec.src_ip, "10.0.0.2");
+    assert_eq!(rec.dst_proto, "443");
+    assert!(!src_tsv.next_packet_into(&mut rec).unwrap());
+
+    // 4. CLI exits cleanly with code 0 and empty stderr on BrokenPipe
+    #[cfg(feature = "cli")]
+    {
+        use kitsune_rs::cli::{run_with_io, CliOutcome};
+        use std::io::Write;
+
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut stdin = io::Cursor::new(pcap);
+        let mut stdout = BrokenPipeWriter;
+        let mut stderr = Vec::new();
+        let mut never_interrupt = || false;
+        let outcome = run_with_io(
+            ["kitsune", "extract", "-"],
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+            &mut never_interrupt,
+        );
+        assert_eq!(outcome, CliOutcome::Exit(0));
+        assert!(
+            stderr.is_empty(),
+            "expected empty stderr on BrokenPipe, got: {}",
+            String::from_utf8_lossy(&stderr)
+        );
     }
 }

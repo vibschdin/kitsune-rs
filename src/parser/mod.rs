@@ -115,10 +115,96 @@ impl PacketRecord {
     }
 }
 
+/// Small stack-buffered prefix reader used when auto-detecting text/TSV streams
+/// without requiring a single `fill_buf()` call to return all probe bytes.
+struct PrefixedBufReader<R> {
+    prefix: [u8; 16],
+    prefix_pos: usize,
+    prefix_len: usize,
+    inner: R,
+}
+
+impl<R> PrefixedBufReader<R> {
+    #[inline]
+    fn new(inner: R, bytes: &[u8]) -> Self {
+        debug_assert!(bytes.len() <= 16);
+        let mut prefix = [0u8; 16];
+        prefix[..bytes.len()].copy_from_slice(bytes);
+        Self {
+            prefix,
+            prefix_pos: 0,
+            prefix_len: bytes.len(),
+            inner,
+        }
+    }
+
+    #[inline]
+    fn empty(inner: R) -> Self {
+        Self {
+            prefix: [0u8; 16],
+            prefix_pos: 0,
+            prefix_len: 0,
+            inner,
+        }
+    }
+}
+
+impl<R: Read> Read for PrefixedBufReader<R> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.prefix_pos < self.prefix_len {
+            let avail = self.prefix_len - self.prefix_pos;
+            let n = avail.min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+            self.prefix_pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<R: BufRead> BufRead for PrefixedBufReader<R> {
+    #[inline]
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.prefix_pos < self.prefix_len {
+            Ok(&self.prefix[self.prefix_pos..self.prefix_len])
+        } else {
+            self.inner.fill_buf()
+        }
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        if self.prefix_pos < self.prefix_len {
+            self.prefix_pos = (self.prefix_pos + amt).min(self.prefix_len);
+        } else {
+            self.inner.consume(amt);
+        }
+    }
+}
+
+fn read_probe_up_to<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    filled: &mut usize,
+    target: usize,
+) -> std::io::Result<()> {
+    let target = target.min(buf.len());
+    while *filled < target {
+        match reader.read(&mut buf[*filled..target]) {
+            Ok(0) => break,
+            Ok(n) => *filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 enum SourceKind<R: BufRead> {
     Pcap(PcapReader<R>),
     PcapNg(PcapNgReader<R>),
-    Tsv(TsvReader<R>),
+    Tsv(TsvReader<PrefixedBufReader<R>>),
     Closed,
 }
 
@@ -156,29 +242,32 @@ impl<R: BufRead> PacketSource<R> {
         let inner = match format {
             CaptureFormat::Pcap => SourceKind::Pcap(PcapReader::new(reader)?),
             CaptureFormat::PcapNg => SourceKind::PcapNg(PcapNgReader::new(reader)?),
-            CaptureFormat::Tsv => SourceKind::Tsv(TsvReader::new(reader)),
+            CaptureFormat::Tsv => SourceKind::Tsv(TsvReader::new(PrefixedBufReader::empty(reader))),
         };
         Ok(Self { format, inner })
     }
 
-    /// Auto-detects [`CaptureFormat`] by peeking the first 4 bytes of `reader` (falling back to `path` extension).
+    /// Auto-detects [`CaptureFormat`] by reading the leading magic/header bytes of `reader`
+    /// (resilient to short reads on pipes/streams, falling back to `path` extension for `.tsv`).
     pub fn from_buf_read_auto(mut reader: R, path: Option<&Path>) -> Result<Self> {
-        let peek = reader.fill_buf()?;
-        if peek.len() >= 4 {
-            let magic = [peek[0], peek[1], peek[2], peek[3]];
+        const TSV_PREFIX: &[u8; 16] = b"frame.time_epoch";
+        let mut probe = [0u8; 16];
+        let mut n = 0usize;
+        read_probe_up_to(&mut reader, &mut probe, &mut n, 4)?;
+
+        if n >= 4 {
+            let magic = [probe[0], probe[1], probe[2], probe[3]];
             match magic {
                 [0xd4, 0xc3, 0xb2, 0xa1]
                 | [0xa1, 0xb2, 0xc3, 0xd4]
                 | [0x4d, 0x3c, 0xb2, 0xa1]
                 | [0xa1, 0xb2, 0x3c, 0x4d] => {
-                    reader.consume(4);
                     return Ok(Self {
                         format: CaptureFormat::Pcap,
                         inner: SourceKind::Pcap(PcapReader::with_magic(reader, magic)?),
                     });
                 }
                 [0x0a, 0x0d, 0x0d, 0x0a] => {
-                    reader.consume(4);
                     return Ok(Self {
                         format: CaptureFormat::PcapNg,
                         inner: SourceKind::PcapNg(PcapNgReader::with_magic(reader, magic)?),
@@ -194,11 +283,24 @@ impl<R: BufRead> PacketSource<R> {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
 
-        if matches!(ext.as_deref(), Some("tsv")) || peek.starts_with(b"frame.time_epoch") {
+        if matches!(ext.as_deref(), Some("tsv")) {
             return Ok(Self {
                 format: CaptureFormat::Tsv,
-                inner: SourceKind::Tsv(TsvReader::new(reader)),
+                inner: SourceKind::Tsv(TsvReader::new(PrefixedBufReader::new(reader, &probe[..n]))),
             });
+        }
+
+        if n == 4 && probe[..4] == TSV_PREFIX[..4] {
+            read_probe_up_to(&mut reader, &mut probe, &mut n, TSV_PREFIX.len())?;
+            if n == TSV_PREFIX.len() && &probe[..TSV_PREFIX.len()] == TSV_PREFIX {
+                return Ok(Self {
+                    format: CaptureFormat::Tsv,
+                    inner: SourceKind::Tsv(TsvReader::new(PrefixedBufReader::new(
+                        reader,
+                        &probe[..n],
+                    ))),
+                });
+            }
         }
 
         let name = path

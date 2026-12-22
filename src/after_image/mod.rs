@@ -947,22 +947,27 @@ impl IncStatDB {
             )));
         }
 
+        let mut seen_free_stats = vec![false; self.stats.len()];
         for &idx in &self.free_stats {
-            if idx >= self.stats.len() || self.stats[idx].is_some() {
+            if idx >= self.stats.len() || self.stats[idx].is_some() || seen_free_stats[idx] {
                 return Err(KitsuneError::InvalidParameter(format!(
-                    "IncStatDB deserialized free_stats contains invalid or live index {idx}"
+                    "IncStatDB deserialized free_stats contains invalid, live, or duplicate index {idx}"
                 )));
             }
+            seen_free_stats[idx] = true;
         }
+        let mut seen_free_covs = vec![false; self.covs.len()];
         for &idx in &self.free_covs {
-            if idx >= self.covs.len() || self.covs[idx].is_some() {
+            if idx >= self.covs.len() || self.covs[idx].is_some() || seen_free_covs[idx] {
                 return Err(KitsuneError::InvalidParameter(format!(
-                    "IncStatDB deserialized free_covs contains invalid or live index {idx}"
+                    "IncStatDB deserialized free_covs contains invalid, live, or duplicate index {idx}"
                 )));
             }
+            seen_free_covs[idx] = true;
         }
 
         let mut indexed_stats = 0usize;
+        let mut seen_indexed = vec![false; self.stats.len()];
         for (key, slots) in &self.by_key {
             let inline_len = slots.inline_len as usize;
             if inline_len > INLINE_LAMBDAS {
@@ -976,11 +981,17 @@ impl IncStatDB {
                         "IncStatDB deserialized by_key['{key}'] points to missing stat slot {idx}"
                     )));
                 };
+                if seen_indexed[idx] {
+                    return Err(KitsuneError::InvalidParameter(format!(
+                        "IncStatDB deserialized by_key contains duplicate reference to stat slot {idx}"
+                    )));
+                }
                 if stat.lambda.to_bits() != bits || stat.id.as_ref() != key.as_ref() {
                     return Err(KitsuneError::InvalidParameter(format!(
                         "IncStatDB deserialized by_key['{key}'] metadata mismatch at slot {idx}"
                     )));
                 }
+                seen_indexed[idx] = true;
                 indexed_stats += 1;
             }
         }
@@ -999,10 +1010,21 @@ impl IncStatDB {
                         stat.lambda
                     )));
                 }
+                if !stat.w.is_finite() || stat.w < 0.0 {
+                    return Err(KitsuneError::InvalidParameter(format!(
+                        "IncStatDB deserialized stat[{idx}] has invalid weight {}",
+                        stat.w
+                    )));
+                }
                 for &cov_idx in &stat.covs {
-                    if !matches!(self.covs.get(cov_idx), Some(Some(_))) {
+                    let Some(Some(cov)) = self.covs.get(cov_idx) else {
                         return Err(KitsuneError::InvalidParameter(format!(
                             "IncStatDB deserialized stat[{idx}] references missing cov slot {cov_idx}"
+                        )));
+                    };
+                    if cov.stats[0] != idx && cov.stats[1] != idx {
+                        return Err(KitsuneError::InvalidParameter(format!(
+                            "IncStatDB deserialized stat[{idx}] references unrelated cov slot {cov_idx}"
                         )));
                     }
                 }
@@ -1011,10 +1033,21 @@ impl IncStatDB {
 
         for (ci, slot) in self.covs.iter().enumerate() {
             if let Some(cov) = slot {
+                if !cov.w3.is_finite() || cov.w3 < 0.0 {
+                    return Err(KitsuneError::InvalidParameter(format!(
+                        "IncStatDB deserialized cov[{ci}] has invalid weight {}",
+                        cov.w3
+                    )));
+                }
                 for &s_idx in &cov.stats {
-                    if !matches!(self.stats.get(s_idx), Some(Some(_))) {
+                    let Some(Some(stat)) = self.stats.get(s_idx) else {
                         return Err(KitsuneError::InvalidParameter(format!(
                             "IncStatDB deserialized cov[{ci}] references missing stat slot {s_idx}"
+                        )));
+                    };
+                    if !stat.covs.contains(&ci) {
+                        return Err(KitsuneError::InvalidParameter(format!(
+                            "IncStatDB deserialized cov[{ci}] is not back-referenced by stat[{s_idx}]"
                         )));
                     }
                 }

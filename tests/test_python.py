@@ -935,3 +935,108 @@ def test_rust_and_python_cli_exact_parity(
     assert rc_py_e == 0
     py_ext = capsys.readouterr().out
     assert rs_ext.stdout == py_ext
+
+
+def test_cli_streaming_short_reads_broken_pipe_and_interrupts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+    import subprocess
+    import time
+
+    from kitsune_rs._cli import main as cli_main
+
+    pcap_path = _make_synthetic_pcap(tmp_path / "edge.pcap", n_benign=5, n_attack=0)
+    pcap_bytes = pcap_path.read_bytes()
+
+    # 1. Chunked 2-byte Python stdin works for both PCAP and TSV auto-detection
+    class ChunkedReader:
+        def __init__(self, data: bytes, step: int = 2) -> None:
+            self._data = data
+            self._pos = 0
+            self._step = step
+
+        def read(self, n: int = -1) -> bytes:
+            if self._pos >= len(self._data):
+                return b""
+            size = self._step if n < 0 else min(self._step, n)
+            end = min(len(self._data), self._pos + size)
+            chunk = self._data[self._pos : end]
+            self._pos = end
+            return chunk
+
+    monkeypatch.setattr(sys, "stdin", ChunkedReader(pcap_bytes, step=2))
+    assert cli_main(["extract", "-", "--limit", "2"]) == 0
+    assert len(capsys.readouterr().out.strip().splitlines()) == 3
+    monkeypatch.undo()
+
+    tsv_bytes = (
+        b"frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\t"
+        b"tcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\t"
+        b"icmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\t"
+        b"arp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst\n"
+        b"1700000000.1\t64\t00:11:22:33:44:55\t66:77:88:99:aa:bb\t"
+        b"10.0.0.2\t10.0.0.1\t50000\t443\t\t\t\t\t\t\t\t\t\t\t\n"
+    )
+    monkeypatch.setattr(sys, "stdin", ChunkedReader(tsv_bytes, step=2))
+    assert cli_main(["extract", "-"]) == 0
+    assert len(capsys.readouterr().out.strip().splitlines()) == 2
+    monkeypatch.undo()
+
+    # 2. KeyboardInterrupt in redirected Python stdin returns 130 with empty stderr
+    class InterruptingReader:
+        def read(self, _n: int = -1) -> bytes:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys, "stdin", InterruptingReader())
+    assert cli_main(["extract", "-"]) == 130
+    assert capsys.readouterr().err == ""
+    monkeypatch.undo()
+
+    # 3. BrokenPipeError on redirected Python stdout exits 0 cleanly without error text
+    class BrokenPipeWriter:
+        def write(self, _s: str) -> int:
+            raise BrokenPipeError("broken pipe")
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stdout", BrokenPipeWriter())
+    assert cli_main(["extract", str(pcap_path)]) == 0
+    assert capsys.readouterr().err == ""
+    monkeypatch.undo()
+
+    # 4. Non-UTF-8 surrogate-escaped argv on POSIX is passed cleanly as OsString
+    if os.name == "posix":
+        bad_arg = os.fsdecode(b"nonexistent_\xff_capture.pcap")
+        assert cli_main(["run", bad_arg]) == 1
+        assert "error:" in capsys.readouterr().err
+
+        # 5. Live stdin subprocess exits cleanly on SIGINT both before and after header
+        for send_header in (False, True):
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "kitsune_rs", "run", "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                assert proc.stdin is not None
+                if send_header:
+                    proc.stdin.write(pcap_bytes[:24])
+                    proc.stdin.flush()
+                time.sleep(0.25)
+                proc.send_signal(signal.SIGINT)
+                rc = proc.wait(timeout=3.0)
+                stderr_out = proc.stderr.read() if proc.stderr is not None else b""
+                assert rc == 130
+                assert b"error: I/O error:" not in stderr_out
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
