@@ -104,7 +104,7 @@ impl KitNetConfig {
 
 /// Online unsupervised autoencoder-ensemble anomaly detector (`KitNET` in `KitNET/KitNET.py`).
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct KitNET {
     n: usize,
     m: usize,
@@ -671,9 +671,7 @@ impl KitNET {
     /// and validates internal dimension invariants.
     #[cfg(feature = "serde")]
     pub fn from_json(json: &str) -> Result<Self> {
-        let detector: Self = serde_json::from_str(json)?;
-        detector.validate()?;
-        Ok(detector)
+        Ok(serde_json::from_str(json)?)
     }
 
     #[cfg(feature = "serde")]
@@ -705,6 +703,7 @@ impl KitNET {
                 "KitNET deserialized max_train_rmse must be non-negative and finite".into(),
             ));
         }
+        self.log_normal.validate()?;
         if self.fm.num_features() != self.n {
             return Err(KitsuneError::InvalidParameter(
                 "KitNET deserialized CorClust dimensionality does not match n_features".into(),
@@ -760,5 +759,71 @@ impl KitNET {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for KitNET {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawKitNET {
+            n: usize,
+            m: usize,
+            fm_grace_period: usize,
+            ad_grace_period: usize,
+            #[serde(default)]
+            cal_grace_period: usize,
+            #[serde(default)]
+            train_threshold: Option<f64>,
+            #[serde(default)]
+            extend_grace_on_skip: bool,
+            lr: f64,
+            hr: f64,
+            seed: u32,
+            n_trained: usize,
+            #[serde(default)]
+            n_calibrated: usize,
+            #[serde(default)]
+            n_skipped_contaminated: usize,
+            n_executed: usize,
+            feature_map: Option<Vec<Vec<usize>>>,
+            fm: CorClust,
+            ensemble_layer: Vec<DenoisingAutoencoder>,
+            output_layer: Option<DenoisingAutoencoder>,
+            #[serde(default)]
+            max_train_rmse: f64,
+            #[serde(default)]
+            log_normal: LogNormalCalibrator,
+        }
+        let raw = RawKitNET::deserialize(deserializer)?;
+        let detector = Self {
+            n: raw.n,
+            m: raw.m,
+            fm_grace_period: raw.fm_grace_period,
+            ad_grace_period: raw.ad_grace_period,
+            cal_grace_period: raw.cal_grace_period,
+            train_threshold: raw.train_threshold,
+            extend_grace_on_skip: raw.extend_grace_on_skip,
+            lr: raw.lr,
+            hr: raw.hr,
+            seed: raw.seed,
+            n_trained: raw.n_trained,
+            n_calibrated: raw.n_calibrated,
+            n_skipped_contaminated: raw.n_skipped_contaminated,
+            n_executed: raw.n_executed,
+            feature_map: raw.feature_map,
+            fm: raw.fm,
+            ensemble_layer: raw.ensemble_layer,
+            output_layer: raw.output_layer,
+            max_train_rmse: raw.max_train_rmse,
+            log_normal: raw.log_normal,
+            scratch_sub: Vec::with_capacity(raw.m),
+            scratch_l1: Vec::new(),
+        };
+        detector.validate().map_err(serde::de::Error::custom)?;
+        Ok(detector)
     }
 }

@@ -168,7 +168,7 @@ exec_scores = rmses[55_001:]  # skip fm_grace + ad_grace + 1 grace-period packet
 print(f"Processed {len(rmses):,} packets | max RMSE = {np.max(exec_scores):.4f}")
 
 # Persist and reload a trained KitNET anomaly detector
-k.anom_detector.save("kitnet_mirai.json")
+k.save_model("kitnet_mirai.json")
 ```
 
 #### Drop-in `Kitsune-py` Compatibility Mode

@@ -19,7 +19,7 @@ pub struct PcapReader<R: Read> {
 
 impl<R: Read> PcapReader<R> {
     /// Creates a `PcapReader` when the first 4 magic bytes have already been read.
-    pub fn with_magic(mut reader: R, magic_bytes: [u8; 4]) -> Result<Self> {
+    pub(crate) fn with_magic(mut reader: R, magic_bytes: [u8; 4]) -> Result<Self> {
         let (is_le, ts_scale) = match magic_bytes {
             [0xd4, 0xc3, 0xb2, 0xa1] => (true, 1e-6),
             [0xa1, 0xb2, 0xc3, 0xd4] => (false, 1e-6),

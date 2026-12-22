@@ -75,21 +75,21 @@ fn default_nan() -> f64 {
 /// Damped incremental 1D stream statistics tracker (`incStat` in `AfterImage.py`).
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct IncStat {
+pub(crate) struct IncStat {
     /// Stream identifier.
-    pub id: Box<str>,
+    pub(crate) id: Box<str>,
     /// Damped linear sum (CF₁).
-    pub cf1: f64,
+    pub(crate) cf1: f64,
     /// Damped sum of squares (CF₂).
-    pub cf2: f64,
+    pub(crate) cf2: f64,
     /// Damped weight (`w`). Initialized to `1e-20` to avoid zero-division on creation.
-    pub w: f64,
+    pub(crate) w: f64,
     /// If `true`, values inserted are replaced by inter-arrival time differences (jitter).
-    pub is_type_diff: bool,
+    pub(crate) is_type_diff: bool,
     /// Exponential decay rate λ.
-    pub lambda: f64,
+    pub(crate) lambda: f64,
     /// Timestamp of the most recent observation or decay update.
-    pub last_timestamp: f64,
+    pub(crate) last_timestamp: f64,
     #[cfg_attr(feature = "serde", serde(skip, default = "default_nan"))]
     cur_mean: f64,
     #[cfg_attr(feature = "serde", serde(skip, default = "default_nan"))]
@@ -103,7 +103,7 @@ pub struct IncStat {
 impl IncStat {
     /// Creates a new damped incremental statistics tracker.
     #[inline]
-    pub fn new(lambda: f64, id: &str, init_time: f64, is_type_diff: bool) -> Self {
+    pub(crate) fn new(lambda: f64, id: &str, init_time: f64, is_type_diff: bool) -> Self {
         Self {
             id: id.into(),
             cf1: 0.0,
@@ -161,12 +161,6 @@ impl IncStat {
         self.cur_var = f64::NAN;
         self.cur_std = f64::NAN;
         v
-    }
-
-    /// Current damped weight `w`.
-    #[inline]
-    pub fn weight(&self) -> f64 {
-        self.w
     }
 
     /// Current damped mean `μ = CF1 / w` (lazily cached).
@@ -259,17 +253,17 @@ impl IncStat {
 /// Damped incremental 2D covariance tracker between two streams (`incStat_cov` in `AfterImage.py`).
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct IncStatCov {
+pub(crate) struct IncStatCov {
     /// Arena indices `[idx0, idx1]` into `IncStatDB::stats`.
     pub(crate) stats: [usize; 2],
     /// Most recent mean-centered residuals `[r0, r1]`.
-    pub last_res: [f64; 2],
+    pub(crate) last_res: [f64; 2],
     /// Damped sum of residual products (CF₃).
-    pub cf3: f64,
+    pub(crate) cf3: f64,
     /// Damped weight (`w3`).
-    pub w3: f64,
+    pub(crate) w3: f64,
     /// Timestamp of most recent CF₃ update/decay.
-    pub last_timestamp_cf3: f64,
+    pub(crate) last_timestamp_cf3: f64,
 }
 
 impl IncStatCov {
@@ -447,7 +441,7 @@ impl LambdaSlots {
 /// perform **a single hash lookup per channel** and **zero heap allocations** on existing streams.
 /// Supports slot reuse via free-lists and decayed-record eviction (`clean_old_records`).
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct IncStatDB {
     limit: usize,
     default_lambda: Option<f64>,
@@ -477,14 +471,14 @@ pub struct IncStatDB {
 
 impl Default for IncStatDB {
     fn default() -> Self {
-        Self::new(usize::MAX, None)
+        Self::new_unchecked(usize::MAX, None)
     }
 }
 
 impl IncStatDB {
     /// Creates a new `IncStatDB` with a maximum stream entry `limit` and optional `default_lambda`,
     /// validating that `default_lambda` (when `Some`) is finite and strictly positive.
-    pub fn try_new(limit: usize, default_lambda: Option<f64>) -> Result<Self> {
+    pub fn new(limit: usize, default_lambda: Option<f64>) -> Result<Self> {
         if let Some(lam) = default_lambda {
             if !lam.is_finite() || lam <= 0.0 {
                 return Err(KitsuneError::InvalidParameter(format!(
@@ -492,12 +486,10 @@ impl IncStatDB {
                 )));
             }
         }
-        Ok(Self::new(limit, default_lambda))
+        Ok(Self::new_unchecked(limit, default_lambda))
     }
 
-    /// Creates a new `IncStatDB` with a maximum stream entry `limit` and optional `default_lambda`.
-    pub fn new(limit: usize, default_lambda: Option<f64>) -> Self {
-        let default_lambda = default_lambda.filter(|v| !v.is_nan());
+    pub(crate) fn new_unchecked(limit: usize, default_lambda: Option<f64>) -> Self {
         Self {
             limit,
             default_lambda,
@@ -849,7 +841,7 @@ impl IncStatDB {
 
     /// Registers a stream `(id, lambda)` if missing and returns its arena index.
     #[inline]
-    pub fn register(
+    pub(crate) fn register(
         &mut self,
         id: &str,
         lambda: f64,
@@ -1109,7 +1101,7 @@ impl IncStatDB {
 
     /// Registers 2D covariance tracking between `id1` and `id2` under `lambda` and returns the cov arena index.
     #[inline]
-    pub fn register_cov(
+    pub(crate) fn register_cov(
         &mut self,
         id1: &str,
         id2: &str,
@@ -1157,9 +1149,8 @@ impl IncStatDB {
         cov.last_res[inc] = res;
     }
 
-    /// Updates (or registers) stream `id` with observation `(t, v)` and returns its arena index.
     #[inline]
-    pub fn update(
+    pub(crate) fn update_indexed(
         &mut self,
         id: &str,
         t: f64,
@@ -1180,6 +1171,20 @@ impl IncStatDB {
             self.update_cov_by_index(cov_idx, idx, v_eff, t);
         }
         Ok(idx)
+    }
+
+    /// Updates (or registers) stream `id` with observation `(t, v)`.
+    #[inline]
+    pub fn update(
+        &mut self,
+        id: &str,
+        t: f64,
+        v: f64,
+        lambda: f64,
+        is_type_diff: bool,
+    ) -> Result<()> {
+        self.update_indexed(id, t, v, lambda, is_type_diff)?;
+        Ok(())
     }
 
     #[inline]
@@ -1253,7 +1258,7 @@ impl IncStatDB {
         lambda: f64,
         is_type_diff: bool,
     ) -> Result<[f64; 3]> {
-        let idx = self.update(id, t, v, lambda, is_type_diff)?;
+        let idx = self.update_indexed(id, t, v, lambda, is_type_diff)?;
         Ok(self.pull_1d_stats(idx))
     }
 
@@ -1516,5 +1521,74 @@ impl IncStatDB {
             format!("{lam}_covariance_0_1"),
             format!("{lam}_pcc_0_1"),
         ]
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for IncStatDB {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawIncStatDB {
+            limit: usize,
+            default_lambda: Option<f64>,
+            #[serde(default)]
+            mode: AfterImageMode,
+            #[serde(default)]
+            cutoff_weight: Option<f64>,
+            #[serde(default)]
+            evict_on_full: bool,
+            total_entries: usize,
+            #[serde(default)]
+            live_covs: usize,
+            by_key: FxHashMap<Box<str>, LambdaSlots>,
+            stats: Vec<Option<IncStat>>,
+            #[serde(default)]
+            free_stats: Vec<usize>,
+            covs: Vec<Option<IncStatCov>>,
+            #[serde(default)]
+            free_covs: Vec<usize>,
+        }
+        let raw = RawIncStatDB::deserialize(deserializer)?;
+        let db = Self {
+            limit: raw.limit,
+            default_lambda: raw.default_lambda,
+            mode: raw.mode,
+            cutoff_weight: raw.cutoff_weight,
+            evict_on_full: raw.evict_on_full,
+            total_entries: raw.total_entries,
+            live_covs: raw.live_covs,
+            by_key: raw.by_key,
+            stats: raw.stats,
+            free_stats: raw.free_stats,
+            covs: raw.covs,
+            free_covs: raw.free_covs,
+            cov_map: FxHashMap::default(),
+            cov_map_hydrated: false,
+            evict_cursor: 0,
+        };
+        db.validate().map_err(serde::de::Error::custom)?;
+        Ok(db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_incstat_decay_underflow_invalidates_cached_stats() {
+        let mut stat = IncStat::new(5.0, "hostA", 0.0, false);
+        stat.cf1 = 100.0;
+        stat.cf2 = 10_000.0;
+        stat.w = 1.0;
+        assert_eq!(stat.mean(), 100.0);
+        stat.process_decay(500.0);
+        assert_eq!(stat.w, 0.0);
+        assert_eq!(stat.mean(), 0.0);
+        assert_eq!(stat.var(), 0.0);
+        assert_eq!(stat.std(), 0.0);
     }
 }

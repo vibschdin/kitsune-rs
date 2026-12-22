@@ -237,6 +237,12 @@ impl PyDenoisingAutoencoder {
         self.inner.n_trained()
     }
 
+    /// Legacy `KitNET-py` alias for `n_trained`.
+    #[getter]
+    fn n(&self) -> usize {
+        self.inner.n_trained()
+    }
+
     /// Returns `True` while `n_trained < grace_period`.
     fn in_grace(&self) -> bool {
         self.inner.in_grace()
@@ -297,6 +303,13 @@ impl PyCorClust {
 
     #[getter]
     fn num_samples(&self) -> usize {
+        self.inner.num_samples()
+    }
+
+    /// Legacy `KitNET-py` alias for `num_samples`.
+    #[getter]
+    #[pyo3(name = "N")]
+    fn num_samples_compat(&self) -> usize {
         self.inner.num_samples()
     }
 
@@ -462,7 +475,19 @@ impl PyKitNET {
     }
 
     #[getter]
+    #[pyo3(name = "FM_grace_period")]
+    fn fm_grace_period_compat(&self) -> usize {
+        self.inner.fm_grace_period()
+    }
+
+    #[getter]
     fn ad_grace_period(&self) -> usize {
+        self.inner.ad_grace_period()
+    }
+
+    #[getter]
+    #[pyo3(name = "AD_grace_period")]
+    fn ad_grace_period_compat(&self) -> usize {
         self.inner.ad_grace_period()
     }
 
@@ -747,7 +772,7 @@ impl PyIncStatDB {
         let lim = parse_limit(limit)?.unwrap_or(usize::MAX);
         let lam = default_lambda.filter(|v| !v.is_nan());
         let parsed_mode = AfterImageMode::parse(mode).map_err(to_py_err)?;
-        let mut inner = IncStatDB::try_new(lim, lam).map_err(to_py_err)?;
+        let mut inner = IncStatDB::new(lim, lam).map_err(to_py_err)?;
         inner.set_mode(parsed_mode);
         if cutoff_weight.is_some() || evict_on_full {
             inner
@@ -776,6 +801,12 @@ impl PyIncStatDB {
         self.inner.clean_old_records(cutoff_weight, cur_time)
     }
 
+    /// Legacy `AfterImage.py` alias for `clean_old_records()`.
+    #[pyo3(name = "cleanOutOldRecords")]
+    fn clean_old_records_compat(&mut self, cutoff_weight: f64, cur_time: f64) -> usize {
+        self.inner.clean_old_records(cutoff_weight, cur_time)
+    }
+
     /// Updates stream `id` with `(t, v)` and returns `[weight, mean, var_or_std]`.
     #[pyo3(signature = (id, t, v, lambda_val = 1.0, is_type_diff = false))]
     fn update_get_1d_stats(
@@ -788,6 +819,22 @@ impl PyIncStatDB {
     ) -> PyResult<[f64; 3]> {
         self.inner
             .update_get_1d_stats(id, t, v, lambda_val, is_type_diff)
+            .map_err(to_py_err)
+    }
+
+    /// Legacy `AfterImage.py` alias for `update_get_1d_stats()`.
+    #[allow(non_snake_case)]
+    #[pyo3(name = "update_get_1D_Stats", signature = (ID, t, v, Lambda = 1.0, isTypeDiff = false))]
+    fn update_get_1d_stats_compat(
+        &mut self,
+        ID: &str,
+        t: f64,
+        v: f64,
+        Lambda: f64,
+        isTypeDiff: bool,
+    ) -> PyResult<[f64; 3]> {
+        self.inner
+            .update_get_1d_stats(ID, t, v, Lambda, isTypeDiff)
             .map_err(to_py_err)
     }
 
@@ -804,6 +851,48 @@ impl PyIncStatDB {
         self.inner
             .update_get_1d2d_stats(id1, id2, t1, v1, lambda_val)
             .map_err(to_py_err)
+    }
+
+    /// Legacy `AfterImage.py` alias for `update_get_1d2d_stats()`.
+    #[allow(non_snake_case)]
+    #[pyo3(name = "update_get_1D2D_Stats", signature = (ID1, ID2, t1, v1, Lambda = 1.0))]
+    fn update_get_1d2d_stats_compat(
+        &mut self,
+        ID1: &str,
+        ID2: &str,
+        t1: f64,
+        v1: f64,
+        Lambda: f64,
+    ) -> PyResult<[f64; 7]> {
+        self.inner
+            .update_get_1d2d_stats(ID1, ID2, t1, v1, Lambda)
+            .map_err(to_py_err)
+    }
+
+    /// Pulls current `[weight, mean, var_or_std]` for `id` without inserting a new observation.
+    #[pyo3(signature = (id, lambda_val = 1.0))]
+    fn get_1d_stats(&mut self, id: &str, lambda_val: f64) -> [f64; 3] {
+        self.inner.get_1d_stats(id, lambda_val)
+    }
+
+    /// Legacy `AfterImage.py` alias for `get_1d_stats()`.
+    #[allow(non_snake_case)]
+    #[pyo3(name = "get_1D_Stats", signature = (ID, Lambda = 1.0))]
+    fn get_1d_stats_compat(&mut self, ID: &str, Lambda: f64) -> [f64; 3] {
+        self.inner.get_1d_stats(ID, Lambda)
+    }
+
+    /// Pulls current `[cov, pcc]` between `id1` and `id2` without inserting a new observation.
+    #[pyo3(signature = (id1, id2, lambda_val = 1.0))]
+    fn get_2d_stats(&mut self, id1: &str, id2: &str, lambda_val: f64) -> [f64; 2] {
+        self.inner.get_2d_stats(id1, id2, lambda_val)
+    }
+
+    /// Legacy `AfterImage.py` alias for `get_2d_stats()`.
+    #[allow(non_snake_case)]
+    #[pyo3(name = "get_2D_Stats", signature = (ID1, ID2, Lambda = 1.0))]
+    fn get_2d_stats_compat(&mut self, ID1: &str, ID2: &str, Lambda: f64) -> [f64; 2] {
+        self.inner.get_2d_stats(ID1, ID2, Lambda)
     }
 }
 
@@ -822,17 +911,23 @@ impl PyNetStat {
         host_limit = 255,
         host_simplex_limit = 1000,
         *,
+        Lambdas = None,
+        HostLimit = None,
+        HostSimplexLimit = None,
         mode = "compat",
         max_entries = None,
         cleanup_interval = None,
         cutoff_weight = 1e-3,
         evict_on_full = false
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, non_snake_case)]
     fn new(
         lambdas: Option<&Bound<'_, PyAny>>,
         host_limit: usize,
         host_simplex_limit: usize,
+        Lambdas: Option<&Bound<'_, PyAny>>,
+        HostLimit: Option<usize>,
+        HostSimplexLimit: Option<usize>,
         mode: &str,
         max_entries: Option<usize>,
         cleanup_interval: Option<usize>,
@@ -844,9 +939,12 @@ impl PyNetStat {
                 "cutoff_weight must be finite and non-negative, got {cutoff_weight}"
             )));
         }
-        let lam = parse_lambdas(lambdas)?;
+        let lam = parse_lambdas(lambdas.or(Lambdas))?;
+        let resolved_host_limit = HostLimit.unwrap_or(host_limit);
+        let resolved_simplex_limit = HostSimplexLimit.unwrap_or(host_simplex_limit);
         let parsed_mode = AfterImageMode::parse(mode).map_err(to_py_err)?;
-        let mut inner = NetStat::try_new(lam, host_limit, host_simplex_limit).map_err(to_py_err)?;
+        let mut inner =
+            NetStat::new(lam, resolved_host_limit, resolved_simplex_limit).map_err(to_py_err)?;
         inner.set_mode(parsed_mode);
         if let Some(budget) = max_entries {
             inner.set_max_entries(Some(budget)).map_err(to_py_err)?;
@@ -887,19 +985,6 @@ impl PyNetStat {
     /// Sets or clears a hard global entry budget (`>= 7`) partitioned across all sub-tables.
     fn set_max_entries(&mut self, max_entries: Option<usize>) -> PyResult<()> {
         self.inner.set_max_entries(max_entries).map_err(to_py_err)
-    }
-
-    /// Directly configures per-table capacity limits for `MI`, `H`, `HH`, `HH_jit`, and `HpHp`.
-    fn set_table_limits(
-        &mut self,
-        mi_limit: usize,
-        src_limit: usize,
-        hh_limit: usize,
-        jit_limit: usize,
-        hp_limit: usize,
-    ) {
-        self.inner
-            .set_table_limits(mi_limit, src_limit, hh_limit, jit_limit, hp_limit);
     }
 
     /// Decays all tables to `cur_time` and removes entries with `weight <= cutoff_weight`.
@@ -1098,6 +1183,13 @@ impl PyFeatureExtractor {
 
     #[getter]
     fn packets_processed(&self) -> usize {
+        self.inner.packets_processed()
+    }
+
+    /// Legacy `FeatureExtractor.py` alias for `packets_processed`.
+    #[getter]
+    #[pyo3(name = "curPacketIndx")]
+    fn packets_processed_compat(&self) -> usize {
         self.inner.packets_processed()
     }
 
@@ -1303,7 +1395,7 @@ impl PyKitsune {
         }
     }
 
-    /// Processes the next packet and returns `None` at EOF.
+    /// Processes the next packet and returns its RMSE score, or `None` at EOF.
     fn next_packet(&mut self) -> PyResult<Option<f64>> {
         self.inner.proc_next_packet().map_err(to_py_err)
     }
@@ -1452,10 +1544,31 @@ impl PyKitsune {
 
     /// Updates the live `KitNET` log-normal calibrator in place with a benign RMSE sample.
     fn calibrate_benign(&mut self, rmse: f64) {
-        self.inner
-            .anom_detector_mut()
-            .log_normal_calibrator_mut()
-            .update(rmse);
+        self.inner.calibrate_benign(rmse);
+    }
+
+    /// Sets or clears a hard global entry cap (`>= 7`) across all underlying AfterImage tables.
+    fn set_max_entries(&mut self, max_entries: Option<usize>) -> PyResult<()> {
+        self.inner.set_max_entries(max_entries).map_err(to_py_err)
+    }
+
+    /// Decays all tracked AfterImage stream tables to `cur_time` and removes records with
+    /// `weight <= cutoff_weight`. Returns the total number of 1D entries evicted.
+    fn clean_old_records(&mut self, cutoff_weight: f64, cur_time: f64) -> usize {
+        self.inner.clean_old_records(cutoff_weight, cur_time)
+    }
+
+    /// Serializes the live `KitNET` model to a JSON string without cloning.
+    #[cfg(feature = "serde")]
+    fn to_model_json(&self) -> PyResult<String> {
+        self.inner.anom_detector().to_json().map_err(to_py_err)
+    }
+
+    /// Saves the live `KitNET` model to a JSON file on disk without cloning.
+    #[cfg(feature = "serde")]
+    fn save_model(&self, path: std::path::PathBuf) -> PyResult<()> {
+        let json = self.inner.anom_detector().to_json().map_err(to_py_err)?;
+        std::fs::write(&path, json).map_err(|e| PyIOError::new_err(e.to_string()))
     }
 
     /// Serializes both `KitNET` and live `NetStat` state to a warm-restart JSON string.
@@ -1472,8 +1585,9 @@ impl PyKitsune {
     }
 
     /// Returns a cloned snapshot of the underlying AfterImage `NetStat` engine.
-    #[getter]
-    fn net_stat(&self) -> PyNetStat {
+    ///
+    /// Mutations to the returned object do not affect this live `Kitsune` pipeline.
+    fn clone_net_stat(&self) -> PyNetStat {
         PyNetStat {
             inner: self.inner.feature_extractor().net_stat().clone(),
         }
@@ -1486,6 +1600,13 @@ impl PyKitsune {
 
     #[getter]
     fn packets_processed(&self) -> usize {
+        self.inner.packets_processed()
+    }
+
+    /// Legacy `FeatureExtractor.py` alias for `packets_processed`.
+    #[getter]
+    #[pyo3(name = "curPacketIndx")]
+    fn packets_processed_compat(&self) -> usize {
         self.inner.packets_processed()
     }
 
@@ -1505,17 +1626,19 @@ impl PyKitsune {
     }
 
     /// Returns a cloned snapshot of the underlying `KitNET` anomaly detector.
-    #[getter]
-    fn anom_detector(&self) -> PyKitNET {
+    ///
+    /// Mutations to the returned object do not affect this live `Kitsune` pipeline.
+    fn clone_anom_detector(&self) -> PyKitNET {
         PyKitNET {
             inner: self.inner.anom_detector().clone(),
         }
     }
 
+    /// Legacy `Kitsune-py` alias returning a cloned snapshot of the live `KitNET` detector.
     #[getter]
     #[pyo3(name = "AnomDetector")]
     fn anom_detector_compat(&self) -> PyKitNET {
-        self.anom_detector()
+        self.clone_anom_detector()
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

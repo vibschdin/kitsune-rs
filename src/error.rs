@@ -5,6 +5,7 @@ use thiserror::Error;
 
 /// Unified error type for `kitsune-rs`.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum KitsuneError {
     /// Underlying I/O error while reading packet captures or model files.
     #[error("I/O error: {0}")]

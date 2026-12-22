@@ -15,7 +15,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI};
 /// and used to score unseen packets by their upper-tail survival probability
 /// `P(S >= s) = 1 - Φ((ln(s) - μ) / σ)`.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct LogNormalCalibrator {
     count: usize,
     mean: f64,
@@ -129,6 +129,40 @@ impl LogNormalCalibrator {
         } else {
             None
         }
+    }
+
+    #[cfg(feature = "serde")]
+    pub(crate) fn validate(&self) -> crate::error::Result<()> {
+        if !self.mean.is_finite() || !self.m2.is_finite() || self.m2 < 0.0 {
+            return Err(crate::error::KitsuneError::InvalidParameter(format!(
+                "LogNormalCalibrator deserialized state has invalid moments (mean={}, m2={})",
+                self.mean, self.m2
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for LogNormalCalibrator {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawLogNormalCalibrator {
+            count: usize,
+            mean: f64,
+            m2: f64,
+        }
+        let raw = RawLogNormalCalibrator::deserialize(deserializer)?;
+        let cal = Self {
+            count: raw.count,
+            mean: raw.mean,
+            m2: raw.m2,
+        };
+        cal.validate().map_err(serde::de::Error::custom)?;
+        Ok(cal)
     }
 }
 

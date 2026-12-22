@@ -23,8 +23,11 @@ from kitsune_rs import (
     Kitsune,
     LogNormalCalibrator,
     NetStat,
+    compat,
+    corClust,
     dA,
     dA_params,
+    incStatDB,
     netStat,
 )
 
@@ -74,9 +77,20 @@ def test_version_and_legacy_aliases() -> None:
         cargo_version = tomllib.load(f)["package"]["version"]
     assert kitsune_rs.__version__ == cargo_version
     assert importlib.metadata.version("kitsune-rs") == cargo_version
-    assert FE is FeatureExtractor
-    assert netStat is NetStat
-    assert dA is DenoisingAutoencoder
+
+    # Removed unsafe / misleading-clone APIs remain hidden
+    assert not hasattr(NetStat, "set_table_limits")
+    assert not hasattr(Kitsune, "anom_detector")
+    assert not hasattr(Kitsune, "net_stat")
+
+    # Top-level and kitsune_rs.compat aliases stay 1:1 with Kitsune-py
+    assert FE is FeatureExtractor is compat.FE
+    assert netStat is NetStat is compat.netStat
+    assert incStatDB is IncStatDB is compat.incStatDB
+    assert corClust is CorClust is compat.corClust
+    assert dA is DenoisingAutoencoder is compat.dA
+    assert dA_params is compat.dA_params
+
     p = dA_params(n_visible=6, hiddenRatio=0.5)
     assert p.gracePeriod == p.grace_period == 10_000
     assert p.hiddenRatio == p.hidden_ratio == 0.5
@@ -85,9 +99,16 @@ def test_version_and_legacy_aliases() -> None:
     ae = p.build()
     assert ae.n_visible == 6
     assert ae.n_hidden == 3
+    assert ae.n == 0
+    assert ae.inGrace() is True
     ae_direct = dA(p)
     assert ae_direct.n_visible == 6
     assert ae_direct.n_hidden == 3
+
+    cc = corClust(2)
+    cc.update([1.0, 2.0])
+    assert cc.N == cc.num_samples == 1
+    assert cc.corrDist().shape == (2, 2)
 
     with pytest.raises(ValueError):
         DenoisingAutoencoder(n_visible=4, hidden_ratio=float("nan"))
@@ -133,14 +154,21 @@ def test_kitsune_drop_in_and_batch_api(tmp_path: Path) -> None:
         tmp_path / "sample.pcap", n_benign=120, n_attack=25
     )
 
-    # 1. Legacy packet-by-packet loop (`proc_next_packet() == -1` on EOF)
-    k1 = Kitsune(str(pcap_path), np.inf, 10, FM_grace_period=30, AD_grace_period=60)
+    # 1. Drop-in Kitsune-py usage: `import Kitsune` -> `import kitsune_rs`
+    k1 = kitsune_rs.Kitsune(
+        str(pcap_path), np.inf, 10, FM_grace_period=30, AD_grace_period=60
+    )
     scores_loop = []
     while True:
         r = k1.proc_next_packet()
         if r == -1.0:
             break
         scores_loop.append(r)
+    assert isinstance(k1.AnomDetector, KitNET)
+    assert k1.AnomDetector.n_trained == 91
+    assert k1.AnomDetector.FM_grace_period == 30
+    assert k1.AnomDetector.AD_grace_period == 60
+    assert k1.AnomDetector.v == k1.feature_map
 
     # 2. High-speed zero-overhead Rust `process_all()`
     k2 = Kitsune(
@@ -164,10 +192,11 @@ def test_kitsune_drop_in_and_batch_api(tmp_path: Path) -> None:
 
     # Context manager closes file handle on exit while keeping detector state intact
     with Kitsune(pcap_path, fm_grace_period=10, ad_grace_period=20) as k_ctx:
-        assert k_ctx.proc_next_packet() == 0.0
-    assert k_ctx.proc_next_packet() == -1.0
+        assert k_ctx.next_packet() == 0.0
+    assert k_ctx.next_packet() is None
     assert k_ctx.packets_processed == 1
-    assert k_ctx.anom_detector.n_trained == 1
+    assert k_ctx.clone_anom_detector().n_trained == 1
+    assert k_ctx.clone_net_stat().total_entries > 0
 
 
 def test_kitnet_2d_batch_and_serialization(tmp_path: Path) -> None:
@@ -179,6 +208,9 @@ def test_kitnet_2d_batch_and_serialization(tmp_path: Path) -> None:
 
     kn2 = KitNET(12, max_autoencoder_size=5, FM_grace_period=25, AD_grace_period=50)
     s_single = np.array([kn2.process(row) for row in data])
+    assert kn2.v == kn2.feature_map
+    assert kn2.FM_grace_period == 25
+    assert kn2.AD_grace_period == 50
 
     np.testing.assert_allclose(s_batch, s_single, rtol=0, atol=1e-15)
 
@@ -273,12 +305,14 @@ def test_fe_and_netstat_compat(tmp_path: Path) -> None:
 
     first = fe.get_next_vector()
     assert first.shape == (100,)
+    assert fe.curPacketIndx == fe.packets_processed == 1
     rest = fe.extract_all()
     assert rest.shape == (9, 100)
+    assert fe.curPacketIndx == 10
     eof_vec = fe.get_next_vector()
     assert len(eof_vec) == 0
 
-    ns = netStat(np.nan, 255, 1000)
+    ns = netStat(Lambdas=np.nan, HostLimit=255, HostSimplexLimit=1000)
     v = ns.updateGetStats(
         0,
         "00:11:22:33:44:55",
@@ -293,10 +327,16 @@ def test_fe_and_netstat_compat(tmp_path: Path) -> None:
     assert v.shape == (100,)
     assert len(ns.getNetStatHeaders()) == 100
 
-    db = IncStatDB(limit=1)
-    db.update_get_1d_stats("a", 1.0, 10.0)
+    db = incStatDB(limit=2)
+    s1 = db.update_get_1D_Stats("a", 1.0, 10.0, Lambda=1.0, isTypeDiff=False)
+    assert len(s1) == 3
+    assert db.get_1D_Stats("a", Lambda=1.0) == s1
+    s12 = db.update_get_1D2D_Stats("a", "b", 1.1, 20.0, Lambda=1.0)
+    assert len(s12) == 7
+    assert len(db.get_2D_Stats("a", "b", Lambda=1.0)) == 2
     with pytest.raises(LookupError):
-        db.update_get_1d_stats("b", 2.0, 10.0)
+        db.update_get_1d_stats("c", 2.0, 10.0)
+    assert db.cleanOutOldRecords(1e-3, 1000.0) == 2
 
     # Legacy np.nan default_lambda works, while invalid lambdas raise ValueError
     db_legacy = IncStatDB(np.inf, np.nan)
@@ -358,7 +398,7 @@ def test_eviction_modes_thresholds_and_pretrained_model(tmp_path: Path) -> None:
 
     # 3. Custom feature_map defaults fm_grace_period to 0
     kn_custom = KitNET(
-        4, max_autoencoder_size=2, AD_grace_period=8, feature_map=[[0, 1], [2, 3]]
+        4, max_autoencoder_size=2, ad_grace_period=8, feature_map=[[0, 1], [2, 3]]
     )
     assert kn_custom.fm_grace_period == 0
     assert kn_custom.phase == "ad_training"
@@ -391,13 +431,13 @@ def test_eviction_modes_thresholds_and_pretrained_model(tmp_path: Path) -> None:
     scores = k_train.process_all()
     assert len(scores) == 110
     assert k_train.max_train_rmse > 0.0
-    trained_model = k_train.anom_detector
+    trained_model = k_train.clone_anom_detector()
     assert trained_model.threshold_for_alpha(0.01) is not None
 
     k_score = Kitsune(pcap_path, mode="compat", model=trained_model)
     assert k_score.phase == "executing"
-    first_score = k_score.proc_next_packet()
-    assert first_score > 0.0
+    first_score = k_score.next_packet()
+    assert first_score is not None and first_score > 0.0
 
     # Dimension mismatch (100-dim model with 115-dim paper mode) raises ValueError
     with pytest.raises(ValueError):
@@ -407,7 +447,7 @@ def test_eviction_modes_thresholds_and_pretrained_model(tmp_path: Path) -> None:
     from kitsune_rs._cli import main as cli_main
 
     model_path = tmp_path / "trained.json"
-    trained_model.save(model_path)
+    k_train.save_model(model_path)
     out_csv = tmp_path / "loaded_scores.csv"
     rc = cli_main(
         [
@@ -496,7 +536,7 @@ def test_calibration_phase_contamination_guard_and_channel_limit(
     k_part.process_all()
     assert k_part.phase == "ad_training"
     assert k_part.remaining_grace_packets == 26  # (10 + 40 + 1 - 35) + 10
-    k_part.anom_detector.save(partial_model)
+    k_part.save_model(partial_model)
 
     rc = cli_main(
         [
@@ -606,7 +646,12 @@ def test_hard_max_entries_nan_guards_direct_thresholds_and_warm_state(
     k_resumed = Kitsune.from_state(pcap_path, state_file)
     assert k_resumed.phase == "executing"
     assert k_resumed.num_features == 115
-    assert k_resumed.proc_next_packet() > 0.0
+    resumed_score = k_resumed.next_packet()
+    assert resumed_score is not None and resumed_score > 0.0
+    assert k_resumed.to_model_json() == k_resumed.clone_anom_detector().to_json()
+    k_resumed.set_max_entries(250)
+    assert k_resumed.max_entries == 250
+    assert k_resumed.clean_old_records(1e-3, 1e12) >= 0
 
     # 6. Python CLI: --alert-format jsonl, --lambdas, --seed, --max-entries, state I/O
     cli_state = tmp_path / "cli_state.json"
@@ -841,7 +886,7 @@ def test_rust_and_python_cli_exact_parity(
     # 3. Direct zero-clone Kitsune.n_executed property
     k_chk = Kitsune(pcap_path, fm_grace_period=10, ad_grace_period=20)
     k_chk.process_all()
-    assert k_chk.n_executed == k_chk.anom_detector.n_executed == 29
+    assert k_chk.n_executed == k_chk.clone_anom_detector().n_executed == 29
 
     # 4. Byte-for-byte parity against native Rust `kitsune` binary when present
     repo_root = Path(__file__).resolve().parent.parent

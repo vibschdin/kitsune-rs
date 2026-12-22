@@ -186,7 +186,13 @@ fn test_afterimage_headers_count_and_format() {
 
 #[test]
 fn test_inc_stat_db_capacity_limit() {
-    let mut db = IncStatDB::new(2, None);
+    assert!(IncStatDB::new(2, Some(0.0)).is_err());
+    assert!(IncStatDB::new(2, Some(-1.0)).is_err());
+    assert!(IncStatDB::new(2, Some(f64::NAN)).is_err());
+    assert!(NetStat::new(Some(vec![-0.5]), 8, 4).is_err());
+    assert!(NetStat::new(Some(vec![f64::INFINITY]), 8, 4).is_err());
+
+    let mut db = IncStatDB::new(2, None).unwrap();
     assert!(db
         .update_get_1d_stats("hostA", 1.0, 60.0, 1.0, false)
         .is_ok());
@@ -479,8 +485,8 @@ frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.
 
     // Reject non-positive / non-finite decay lambdas
     for bad_lam in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert!(NetStat::try_new(Some(vec![1.0, bad_lam]), 255, 1000).is_err());
-        assert!(IncStatDB::try_new(100, Some(bad_lam)).is_err());
+        assert!(NetStat::new(Some(vec![1.0, bad_lam]), 255, 1000).is_err());
+        assert!(IncStatDB::new(100, Some(bad_lam)).is_err());
         let mut db = IncStatDB::default();
         assert!(db
             .update_get_1d_stats("k", 1.0, 10.0, bad_lam, false)
@@ -670,7 +676,7 @@ fn test_serde_untrained_kitnet_and_netstat_and_validation() {
 #[test]
 fn test_afterimage_eviction_and_dos_memory_bound() {
     // 1. Direct clean_old_records reclaims decayed 1D + linked 2D slots
-    let mut db = IncStatDB::new(10, None);
+    let mut db = IncStatDB::new(10, None).unwrap();
     db.update_get_1d2d_stats("10.0.0.1", "10.0.0.2", 0.0, 100.0, 1.0)
         .unwrap();
     assert_eq!(db.len(), 2);
@@ -683,6 +689,7 @@ fn test_afterimage_eviction_and_dos_memory_bound() {
 
     // 2. Evict-on-full bounds memory under random-IP flood (NDSS'18 Section VI)
     let mut ns = NetStat::new(Some(vec![5.0, 1.0]), 8, 4)
+        .unwrap()
         .with_eviction(Some(50), 1e-3, true)
         .unwrap();
     for i in 0..200u32 {
@@ -1021,9 +1028,8 @@ fn test_cli_stdin_streaming_load_model_and_thresholds() {
 
 #[test]
 fn test_decay_underflow_invalidates_cached_stats() {
-    let mut stat = kitsune_rs::IncStat::new(5.0, "hostA", 0.0, false);
     // Insert via IncStatDB so cur_mean/cur_var/cur_std get populated
-    let mut db = IncStatDB::new(16, None);
+    let mut db = IncStatDB::new(16, None).unwrap();
     let _ = db
         .update_get_1d2d_stats("10.0.0.1", "10.0.0.2", 0.0, 120.0, 5.0)
         .unwrap();
@@ -1048,23 +1054,12 @@ fn test_decay_underflow_invalidates_cached_stats() {
         after[2], 0.0,
         "stale cached var must be cleared when w underflows to 0"
     );
-
-    // Direct IncStat check
-    stat.cf1 = 100.0;
-    stat.cf2 = 10_000.0;
-    stat.w = 1.0;
-    assert_eq!(stat.mean(), 100.0);
-    stat.process_decay(500.0);
-    assert_eq!(stat.weight(), 0.0);
-    assert_eq!(stat.mean(), 0.0);
-    assert_eq!(stat.var(), 0.0);
-    assert_eq!(stat.std(), 0.0);
 }
 
 #[test]
 fn test_paper_channel_limit_and_icmp_quoted_socket_isolation() {
     // 1. Paper scales HH channel table limit to host_limit^2 (not host_limit)
-    let mut ns = NetStat::new(Some(vec![1.0]), 16, 4);
+    let mut ns = NetStat::new(Some(vec![1.0]), 16, 4).unwrap();
     assert_eq!(ns.channel_limit(), 16);
     ns.set_mode(AfterImageMode::Paper);
     assert_eq!(ns.channel_limit(), 256);
@@ -1129,7 +1124,7 @@ frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.
 #[test]
 fn test_large_table_clock_eviction_bounds_memory_under_flood() {
     // Table size > 256 exercises O(1) bounded clock-sampled eviction
-    let mut db = IncStatDB::new(512, Some(1.0));
+    let mut db = IncStatDB::new(512, Some(1.0)).unwrap();
     db.set_eviction_policy(Some(1e-3), true).unwrap();
     for i in 0..5_000u32 {
         let key = format!("198.51.{}.{}", (i >> 8) & 0xff, i & 0xff);
@@ -1280,36 +1275,36 @@ fn test_max_entries_hard_cap_and_host_limit_eviction_bound() {
     }
 
     // 3. KitsuneConfig with host_limit + evict_on_full (without session_limit or max_entries)
-    //    must bound HpHp and HH instead of leaving session_limit unbounded.
+    //    must bound HpHp and HH through the public Kitsune pipeline.
+    let mut flood_pkts = Vec::with_capacity(600);
+    for i in 0..600u32 {
+        let frame = build_ipv4_tcp_frame(
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+            [10, 99, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8],
+            [10, 0, 0, 1],
+            (10_000 + i) as u16,
+            80,
+            24,
+        );
+        flood_pkts.push(((i as f64) * 0.001, frame));
+    }
+    let flood_pcap = encode_pcap(&flood_pkts);
     let cfg = KitsuneConfig {
         feature_mode: AfterImageMode::Paper,
+        fm_grace_period: Some(50),
+        ad_grace_period: 50,
         host_limit: Some(16),
         evict_on_full: true,
         ..Default::default()
     };
-    let mut ns = cfg.build_net_stat().unwrap();
-    for i in 0..600u32 {
-        let src_ip = format!("10.99.{}.{}", (i >> 8) & 0xff, i & 0xff);
-        let sport = format!("{}", 10_000 + i);
-        let _ = ns
-            .update_get_stats(
-                Some(0),
-                "00:11:22:33:44:55",
-                "aa:bb:cc:dd:ee:ff",
-                &src_ip,
-                &sport,
-                "10.0.0.1",
-                "80",
-                64.0,
-                (i as f64) * 0.001,
-            )
-            .unwrap();
-    }
+    let mut k_flood = Kitsune::from_bytes(&flood_pcap, cfg).unwrap();
+    let _ = k_flood.process_all().unwrap();
     // Linear cap: MI(160) + H(16) + HH(64) + HH_jit(64) + HpHp(256) = 560
     assert!(
-        ns.total_entries() <= 560,
+        k_flood.feature_extractor().net_stat().total_entries() <= 560,
         "host_limit+evict_on_full failed to bound sub-tables: {}",
-        ns.total_entries()
+        k_flood.feature_extractor().net_stat().total_entries()
     );
 }
 
@@ -1617,6 +1612,7 @@ fn test_edge_cases_small_alpha_limit_shrink_nonfinite_and_corrupted_json() {
 
     for mode in [AfterImageMode::Compat, AfterImageMode::Paper] {
         let mut ns = NetStat::new(Some(vec![1.0]), 16, 4)
+            .unwrap()
             .with_mode(mode)
             .with_max_entries(7)
             .unwrap()
@@ -1643,7 +1639,7 @@ fn test_edge_cases_small_alpha_limit_shrink_nonfinite_and_corrupted_json() {
     }
 
     // Shrinking limit on a populated IncStatDB with evict_on_full evicts down to new limit
-    let mut db = IncStatDB::new(50, Some(1.0));
+    let mut db = IncStatDB::new(50, Some(1.0)).unwrap();
     db.set_eviction_policy(Some(1e-3), true).unwrap();
     for i in 0..40 {
         db.update_get_1d_stats(&format!("h{i}"), i as f64 * 0.01, 64.0, 1.0, false)
@@ -1683,9 +1679,10 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
         .is_err());
 
     // 4. Corrupted NetStat / KitNET JSON fails validation cleanly without panicking
+    //    both via `from_json()` AND via direct `serde_json::from_str::<T>()`
     #[cfg(feature = "serde")]
     {
-        let mut ns_ser = NetStat::new(Some(vec![1.0]), 16, 4);
+        let mut ns_ser = NetStat::new(Some(vec![1.0]), 16, 4).unwrap();
         ns_ser
             .update_get_stats(
                 Some(0),
@@ -1702,8 +1699,10 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
         let valid_json = ns_ser.to_json().unwrap();
         let corrupted_inline = valid_json.replace("\"inline_len\":1", "\"inline_len\":9");
         assert!(NetStat::from_json(&corrupted_inline).is_err());
+        assert!(serde_json::from_str::<NetStat>(&corrupted_inline).is_err());
         let corrupted_count = valid_json.replace("\"total_entries\":1", "\"total_entries\":99");
         assert!(NetStat::from_json(&corrupted_count).is_err());
+        assert!(serde_json::from_str::<NetStat>(&corrupted_count).is_err());
 
         // Corrupted trained KitNET with null norm_min must be rejected
         let mut kn = KitNET::new(
@@ -1723,16 +1722,19 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
         let mut val: serde_json::Value = serde_json::from_str(&kn_json).unwrap();
         val["ensemble_layer"][0]["norm_min"][0] = serde_json::Value::Null;
         assert!(KitNET::from_json(&val.to_string()).is_err());
+        assert!(serde_json::from_str::<KitNET>(&val.to_string()).is_err());
 
         // Corrupted CorClust with negative c_rs must be rejected
         let mut kn_bad_crs: serde_json::Value = serde_json::from_str(&kn_json).unwrap();
         kn_bad_crs["fm"]["c_rs"][0] = serde_json::json!(-1.0);
         assert!(KitNET::from_json(&kn_bad_crs.to_string()).is_err());
+        assert!(serde_json::from_str::<KitNET>(&kn_bad_crs.to_string()).is_err());
 
         // Corrupted NetStat: sub-table mode mismatch, duplicate free_stats, asymmetric cov back-ref
         let mut ns_val: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
         ns_val["ht_mi"]["mode"] = serde_json::json!("Paper");
         assert!(NetStat::from_json(&ns_val.to_string()).is_err());
+        assert!(serde_json::from_str::<NetStat>(&ns_val.to_string()).is_err());
 
         let mut ns_dup_free: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
         ns_dup_free["ht_mi"]["stats"]
@@ -1742,10 +1744,21 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
         let null_idx = ns_dup_free["ht_mi"]["stats"].as_array().unwrap().len() - 1;
         ns_dup_free["ht_mi"]["free_stats"] = serde_json::json!([null_idx, null_idx]);
         assert!(NetStat::from_json(&ns_dup_free.to_string()).is_err());
+        assert!(serde_json::from_str::<NetStat>(&ns_dup_free.to_string()).is_err());
 
         let mut ns_asym_cov: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
         ns_asym_cov["ht_h"]["stats"][0]["covs"] = serde_json::json!([]);
         assert!(NetStat::from_json(&ns_asym_cov.to_string()).is_err());
+        assert!(serde_json::from_str::<NetStat>(&ns_asym_cov.to_string()).is_err());
+
+        // Direct KitsuneSnapshot serde deserialization rejects feature-count mismatch
+        let bad_snap = serde_json::json!({
+            "kitnet": serde_json::from_str::<serde_json::Value>(&kn_json).unwrap(),
+            "net_stat": serde_json::from_str::<serde_json::Value>(&valid_json).unwrap(),
+        });
+        assert!(
+            serde_json::from_str::<kitsune_rs::KitsuneSnapshot>(&bad_snap.to_string()).is_err()
+        );
     }
 }
 
@@ -1777,14 +1790,11 @@ fn test_streaming_short_read_auto_detection_and_broken_pipe() {
 
     // 1. 2-byte chunked PCAP stream
     let pcap = encode_pcap(&[(1_700_000_000.5, frame.clone())]);
-    let mut src_pcap = PacketSource::from_buf_read_auto(
-        BufReader::new(ChunkedReader {
-            data: &pcap,
-            pos: 0,
-            step: 2,
-        }),
-        None,
-    )
+    let mut src_pcap = PacketSource::from_buf_read(BufReader::new(ChunkedReader {
+        data: &pcap,
+        pos: 0,
+        step: 2,
+    }))
     .unwrap();
     assert_eq!(src_pcap.format(), CaptureFormat::Pcap);
     let mut rec = PacketRecord::with_capacity();
@@ -1795,14 +1805,11 @@ fn test_streaming_short_read_auto_detection_and_broken_pipe() {
 
     // 2. 1-byte chunked PCAPNG stream
     let pcapng = encode_pcapng(&[(1_700_000_000.5, frame)]);
-    let mut src_ng = PacketSource::from_buf_read_auto(
-        BufReader::new(ChunkedReader {
-            data: &pcapng,
-            pos: 0,
-            step: 1,
-        }),
-        None,
-    )
+    let mut src_ng = PacketSource::from_buf_read(BufReader::new(ChunkedReader {
+        data: &pcapng,
+        pos: 0,
+        step: 1,
+    }))
     .unwrap();
     assert_eq!(src_ng.format(), CaptureFormat::PcapNg);
     assert!(src_ng.next_packet_into(&mut rec).unwrap());
@@ -1814,14 +1821,11 @@ fn test_streaming_short_read_auto_detection_and_broken_pipe() {
 frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst
 1700000000.5\t86\t00:10:20:30:40:50\t00:a0:b0:c0:d0:e0\t10.0.0.2\t10.0.0.1\t50000\t443\t\t\t\t\t\t\t\t\t\t\t
 ";
-    let mut src_tsv = PacketSource::from_buf_read_auto(
-        BufReader::new(ChunkedReader {
-            data: tsv.as_bytes(),
-            pos: 0,
-            step: 2,
-        }),
-        None,
-    )
+    let mut src_tsv = PacketSource::from_buf_read(BufReader::new(ChunkedReader {
+        data: tsv.as_bytes(),
+        pos: 0,
+        step: 2,
+    }))
     .unwrap();
     assert_eq!(src_tsv.format(), CaptureFormat::Tsv);
     assert!(src_tsv.next_packet_into(&mut rec).unwrap());

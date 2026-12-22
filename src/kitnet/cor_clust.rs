@@ -9,7 +9,7 @@ use crate::error::{KitsuneError, Result};
 /// features into clusters of size at most `max_clust` via single-linkage hierarchical
 /// agglomerative clustering (exact parity with `scipy.cluster.hierarchy.linkage`).
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct CorClust {
     n: usize,
     c: Vec<f64>,
@@ -279,5 +279,35 @@ impl CorClust {
             }
             _ => unreachable!("dendrogram internal node always has two children"),
         }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for CorClust {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawCorClust {
+            n: usize,
+            c: Vec<f64>,
+            c_r: Vec<f64>,
+            c_rs: Vec<f64>,
+            c_mat: Vec<f64>,
+            count: usize,
+        }
+        let raw = RawCorClust::deserialize(deserializer)?;
+        let cc = Self {
+            n: raw.n,
+            c: raw.c,
+            c_r: raw.c_r,
+            c_rs: raw.c_rs,
+            c_mat: raw.c_mat,
+            count: raw.count,
+            scratch_crt: Vec::new(),
+        };
+        cc.validate().map_err(serde::de::Error::custom)?;
+        Ok(cc)
     }
 }

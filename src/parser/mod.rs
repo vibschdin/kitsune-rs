@@ -1,7 +1,7 @@
 //! Pure-Rust, zero-C-dependency streaming packet parsers (`.pcap`, `.pcapng`, and `.tsv`)
 //! and AfterImage [`FeatureExtractor`] (`FE` in `FeatureExtractor.py`).
 
-pub mod ethernet;
+pub(crate) mod ethernet;
 pub mod pcap;
 pub mod pcapng;
 pub mod tsv;
@@ -247,9 +247,15 @@ impl<R: BufRead> PacketSource<R> {
         Ok(Self { format, inner })
     }
 
+    /// Auto-detects [`CaptureFormat`] from leading magic/header bytes of any [`BufRead`] stream
+    /// (resilient to short reads on pipes and network streams).
+    pub fn from_buf_read(reader: R) -> Result<Self> {
+        Self::from_buf_read_auto(reader, None)
+    }
+
     /// Auto-detects [`CaptureFormat`] by reading the leading magic/header bytes of `reader`
     /// (resilient to short reads on pipes/streams, falling back to `path` extension for `.tsv`).
-    pub fn from_buf_read_auto(mut reader: R, path: Option<&Path>) -> Result<Self> {
+    pub(crate) fn from_buf_read_auto(mut reader: R, path: Option<&Path>) -> Result<Self> {
         const TSV_PREFIX: &[u8; 16] = b"frame.time_epoch";
         let mut probe = [0u8; 16];
         let mut n = 0usize;
@@ -458,10 +464,17 @@ impl<R: BufRead> FeatureExtractor<R> {
         &self.nstat
     }
 
-    /// Mutable access to the underlying [`NetStat`] engine.
+    /// Sets or clears a hard global entry cap (`>= 7`) across all underlying AfterImage tables.
     #[inline]
-    pub fn net_stat_mut(&mut self) -> &mut NetStat {
-        &mut self.nstat
+    pub fn set_max_entries(&mut self, max_entries: Option<usize>) -> Result<()> {
+        self.nstat.set_max_entries(max_entries)
+    }
+
+    /// Decays all tracked AfterImage stream tables to `cur_time` and removes records with
+    /// `weight <= cutoff_weight`. Returns the total number of 1D entries evicted.
+    #[inline]
+    pub fn clean_old_records(&mut self, cutoff_weight: f64, cur_time: f64) -> usize {
+        self.nstat.clean_old_records(cutoff_weight, cur_time)
     }
 
     /// Extracts the next packet's feature vector directly into `out` (`out.len() == self.num_features()`).

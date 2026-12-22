@@ -168,7 +168,7 @@ exec_scores = rmses[55_001:]  # 跳过 fm_grace + ad_grace + 1 个宽限期训�
 print(f"共处理 {len(rmses):,} 个数据包 | 执行期最大 RMSE = {np.max(exec_scores):.4f}")
 
 # 将训练好的 KitNET 模型保存为 JSON，便于后续直接加载推理
-k.anom_detector.save("kitnet_mirai.json")
+k.save_model("kitnet_mirai.json")
 ```
 
 #### 原版 `Kitsune-py` 无缝替换模式

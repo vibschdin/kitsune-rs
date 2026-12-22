@@ -22,7 +22,7 @@ pub const DEFAULT_LAMBDAS: [f64; 5] = [5.0, 3.0, 1.0, 0.1, 0.01];
 ///   4. **HH_jit (`3 * L`)**: Host-to-Host jitter 1D `[weight, mean, std]`
 ///   5. **HpHp (`7 * L`)**: Directional TCP/UDP socket 1D + 2D (zeroed on non-TCP/UDP traffic)
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct NetStat {
     lambdas: Vec<f64>,
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -70,7 +70,10 @@ impl Default for NetStat {
 impl NetStat {
     /// Creates a `NetStat` instance with custom `lambdas`, `host_limit`, and `host_simplex_limit`,
     /// validating that every custom decay factor λ is finite and strictly positive.
-    pub fn try_new(
+    ///
+    /// Uses saturating arithmetic on limits so large limits (such as `100_000_000_000` in
+    /// `FeatureExtractor.py`) never overflow `usize`.
+    pub fn new(
         lambdas: Option<Vec<f64>>,
         host_limit: usize,
         host_simplex_limit: usize,
@@ -84,14 +87,14 @@ impl NetStat {
                 }
             }
         }
-        Ok(Self::new(lambdas, host_limit, host_simplex_limit))
+        Ok(Self::new_unchecked(lambdas, host_limit, host_simplex_limit))
     }
 
-    /// Creates a `NetStat` instance with custom `lambdas`, `host_limit`, and `host_simplex_limit`.
-    ///
-    /// Uses saturating arithmetic on limits so large limits (such as `100_000_000_000` in
-    /// `FeatureExtractor.py`) never overflow `usize`.
-    pub fn new(lambdas: Option<Vec<f64>>, host_limit: usize, host_simplex_limit: usize) -> Self {
+    fn new_unchecked(
+        lambdas: Option<Vec<f64>>,
+        host_limit: usize,
+        host_simplex_limit: usize,
+    ) -> Self {
         let lambdas = match lambdas {
             Some(v) if !v.is_empty() => v,
             _ => DEFAULT_LAMBDAS.to_vec(),
@@ -115,11 +118,11 @@ impl NetStat {
             cutoff_weight: 1e-3,
             evict_on_full: false,
             packets_seen: 0,
-            ht_jit: IncStatDB::new(jit_limit, None),
-            ht_mi: IncStatDB::new(mac_host_limit, None),
-            ht_src: IncStatDB::new(host_limit, None),
-            ht_h: IncStatDB::new(host_limit, None),
-            ht_hp: IncStatDB::new(session_limit, None),
+            ht_jit: IncStatDB::new_unchecked(jit_limit, None),
+            ht_mi: IncStatDB::new_unchecked(mac_host_limit, None),
+            ht_src: IncStatDB::new_unchecked(host_limit, None),
+            ht_h: IncStatDB::new_unchecked(host_limit, None),
+            ht_hp: IncStatDB::new_unchecked(session_limit, None),
             key_buf1: String::with_capacity(96),
             key_buf2: String::with_capacity(96),
         }
@@ -128,7 +131,7 @@ impl NetStat {
     /// Creates a `NetStat` configured identically to `FeatureExtractor.py`.
     pub fn with_feature_extractor_defaults() -> Self {
         let max_limit = usize::MAX / 2;
-        Self::new(None, max_limit, max_limit)
+        Self::new_unchecked(None, max_limit, max_limit)
     }
 
     /// Returns the active [`AfterImageMode`].
@@ -171,7 +174,7 @@ impl NetStat {
     ///
     /// Unlike `host_limit` (which squares for `HH_jit`/`HH` and multiplies by `host_simplex_limit`
     /// for `HpHp`), this sets exact upper bounds on each underlying [`IncStatDB`].
-    pub fn set_table_limits(
+    pub(crate) fn set_table_limits(
         &mut self,
         mi_limit: usize,
         src_limit: usize,
@@ -395,7 +398,7 @@ impl NetStat {
 
     /// Active capacity of the Host-to-Host (`HH`) table (`host_limit` in `Compat`,
     /// `host_limit.saturating_mul(host_limit)` in `Paper`, or the configured budget when
-    /// `max_entries` / `set_table_limits` is active).
+    /// `max_entries` is active).
     #[inline]
     pub fn channel_limit(&self) -> usize {
         self.ht_h.limit()
@@ -801,10 +804,7 @@ impl NetStat {
     /// and validates its decay factors and eviction settings.
     #[cfg(feature = "serde")]
     pub fn from_json(json: &str) -> Result<Self> {
-        let mut ns: Self = serde_json::from_str(json)?;
-        ns.validate()?;
-        ns.hydrate_caches();
-        Ok(ns)
+        Ok(serde_json::from_str(json)?)
     }
 
     #[cfg(feature = "serde")]
@@ -861,5 +861,63 @@ impl NetStat {
             db.validate()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for NetStat {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawNetStat {
+            lambdas: Vec<f64>,
+            #[serde(default)]
+            mode: AfterImageMode,
+            host_limit: usize,
+            session_limit: usize,
+            mac_host_limit: usize,
+            #[serde(default)]
+            max_entries: Option<usize>,
+            #[serde(default)]
+            cleanup_interval: Option<usize>,
+            #[serde(default = "default_cutoff_weight")]
+            cutoff_weight: f64,
+            #[serde(default)]
+            evict_on_full: bool,
+            #[serde(default)]
+            packets_seen: usize,
+            ht_jit: IncStatDB,
+            ht_mi: IncStatDB,
+            #[serde(default)]
+            ht_src: IncStatDB,
+            ht_h: IncStatDB,
+            ht_hp: IncStatDB,
+        }
+        let raw = RawNetStat::deserialize(deserializer)?;
+        let mut ns = Self {
+            lambdas: raw.lambdas,
+            lambda_bits: Vec::new(),
+            mode: raw.mode,
+            host_limit: raw.host_limit,
+            session_limit: raw.session_limit,
+            mac_host_limit: raw.mac_host_limit,
+            max_entries: raw.max_entries,
+            cleanup_interval: raw.cleanup_interval,
+            cutoff_weight: raw.cutoff_weight,
+            evict_on_full: raw.evict_on_full,
+            packets_seen: raw.packets_seen,
+            ht_jit: raw.ht_jit,
+            ht_mi: raw.ht_mi,
+            ht_src: raw.ht_src,
+            ht_h: raw.ht_h,
+            ht_hp: raw.ht_hp,
+            key_buf1: String::with_capacity(96),
+            key_buf2: String::with_capacity(96),
+        };
+        ns.validate().map_err(serde::de::Error::custom)?;
+        ns.hydrate_caches();
+        Ok(ns)
     }
 }

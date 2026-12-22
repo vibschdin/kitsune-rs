@@ -59,17 +59,18 @@
 #![warn(missing_docs)]
 
 pub mod after_image;
+#[doc(hidden)]
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod error;
 pub mod kitnet;
 pub mod parser;
-pub mod rng;
+pub(crate) mod rng;
 
 #[cfg(feature = "python")]
 mod python;
 
-pub use after_image::{AfterImageMode, IncStat, IncStatCov, IncStatDB, NetStat, DEFAULT_LAMBDAS};
+pub use after_image::{AfterImageMode, IncStatDB, NetStat, DEFAULT_LAMBDAS};
 pub use error::{KitsuneError, Result};
 pub use kitnet::{
     AutoencoderParams, CorClust, DenoisingAutoencoder, KitNET, KitNetConfig, KitNetPhase,
@@ -175,7 +176,7 @@ impl Default for KitsuneConfig {
 
 impl KitsuneConfig {
     /// Constructs a configured [`NetStat`] instance matching this `KitsuneConfig`.
-    pub fn build_net_stat(&self) -> Result<NetStat> {
+    pub(crate) fn build_net_stat(&self) -> Result<NetStat> {
         if !self.cutoff_weight.is_finite() || self.cutoff_weight < 0.0 {
             return Err(KitsuneError::InvalidParameter(format!(
                 "cutoff_weight must be finite and non-negative, got {}",
@@ -189,7 +190,7 @@ impl KitsuneConfig {
             (None, Some(_)) => 1_000,
             (None, None) => default_max,
         };
-        let mut nstat = NetStat::try_new(self.lambdas.clone(), host_limit, host_simplex_limit)?;
+        let mut nstat = NetStat::new(self.lambdas.clone(), host_limit, host_simplex_limit)?;
         nstat.set_mode(self.feature_mode);
 
         if let Some(budget) = self.max_entries {
@@ -226,7 +227,7 @@ impl KitsuneConfig {
 /// Restoring a `KitsuneSnapshot` avoids cold-start false positives when resuming detection
 /// across gateway restarts or split capture streams.
 #[cfg(feature = "serde")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct KitsuneSnapshot {
     /// Trained (or partially trained) `KitNET` anomaly detector state.
     pub kitnet: KitNET,
@@ -243,18 +244,33 @@ impl KitsuneSnapshot {
 
     /// Deserializes and validates a `KitsuneSnapshot` from JSON.
     pub fn from_json(json: &str) -> Result<Self> {
-        let mut snap: Self = serde_json::from_str(json)?;
-        snap.kitnet.validate()?;
-        snap.net_stat.validate()?;
-        snap.net_stat.hydrate_caches();
-        if snap.kitnet.num_features() != snap.net_stat.num_features() {
-            return Err(KitsuneError::InvalidParameter(format!(
+        Ok(serde_json::from_str(json)?)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for KitsuneSnapshot {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawKitsuneSnapshot {
+            kitnet: KitNET,
+            net_stat: NetStat,
+        }
+        let raw = RawKitsuneSnapshot::deserialize(deserializer)?;
+        if raw.kitnet.num_features() != raw.net_stat.num_features() {
+            return Err(serde::de::Error::custom(format!(
                 "Snapshot mismatch: KitNET expects {} features, but NetStat produces {}",
-                snap.kitnet.num_features(),
-                snap.net_stat.num_features()
+                raw.kitnet.num_features(),
+                raw.net_stat.num_features()
             )));
         }
-        Ok(snap)
+        Ok(Self {
+            kitnet: raw.kitnet,
+            net_stat: raw.net_stat,
+        })
     }
 }
 
@@ -526,16 +542,29 @@ impl<R: BufRead> Kitsune<R> {
         &self.fe
     }
 
-    /// Mutable reference to the underlying [`FeatureExtractor`].
-    #[inline]
-    pub fn feature_extractor_mut(&mut self) -> &mut FeatureExtractor<R> {
-        &mut self.fe
-    }
-
     /// Immutable reference to the underlying [`KitNET`] anomaly detector.
     #[inline]
     pub fn anom_detector(&self) -> &KitNET {
         &self.anom_detector
+    }
+
+    /// Incorporates an additional benign RMSE sample into the live [`KitNET`] log-normal calibrator.
+    #[inline]
+    pub fn calibrate_benign(&mut self, rmse: f64) {
+        self.anom_detector.log_normal_calibrator_mut().update(rmse);
+    }
+
+    /// Sets or clears a hard global entry cap (`>= 7`) across all underlying AfterImage tables.
+    #[inline]
+    pub fn set_max_entries(&mut self, max_entries: Option<usize>) -> Result<()> {
+        self.fe.set_max_entries(max_entries)
+    }
+
+    /// Decays all tracked AfterImage stream tables to `cur_time` and removes records with
+    /// `weight <= cutoff_weight`. Returns the total number of 1D entries evicted.
+    #[inline]
+    pub fn clean_old_records(&mut self, cutoff_weight: f64, cur_time: f64) -> usize {
+        self.fe.clean_old_records(cutoff_weight, cur_time)
     }
 
     /// Closes the underlying packet source, immediately releasing any OS file handles.
@@ -555,10 +584,43 @@ impl<R: BufRead> Kitsune<R> {
             net_stat: self.fe.net_stat().clone(),
         }
     }
+}
 
-    /// Mutable reference to the underlying [`KitNET`] anomaly detector.
-    #[inline]
-    pub fn anom_detector_mut(&mut self) -> &mut KitNET {
-        &mut self.anom_detector
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_net_stat_bounds_tables_under_host_limit_eviction() {
+        let cfg = KitsuneConfig {
+            feature_mode: AfterImageMode::Paper,
+            host_limit: Some(16),
+            evict_on_full: true,
+            ..Default::default()
+        };
+        let mut ns = cfg.build_net_stat().unwrap();
+        for i in 0..600u32 {
+            let src_ip = format!("10.99.{}.{}", (i >> 8) & 0xff, i & 0xff);
+            let sport = format!("{}", 10_000 + i);
+            let _ = ns
+                .update_get_stats(
+                    Some(0),
+                    "00:11:22:33:44:55",
+                    "aa:bb:cc:dd:ee:ff",
+                    &src_ip,
+                    &sport,
+                    "10.0.0.1",
+                    "80",
+                    64.0,
+                    (i as f64) * 0.001,
+                )
+                .unwrap();
+        }
+        // Linear cap: MI(160) + H(16) + HH(64) + HH_jit(64) + HpHp(256) = 560
+        assert!(
+            ns.total_entries() <= 560,
+            "host_limit+evict_on_full left tables unbounded: {}",
+            ns.total_entries()
+        );
     }
 }

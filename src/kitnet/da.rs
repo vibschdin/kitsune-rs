@@ -50,7 +50,7 @@ impl Default for AutoencoderParams {
 /// Performs incremental `[0, 1]` min-max feature normalization and single-instance
 /// SGD updates with sigmoid activations and tied weights (`W' = Wᵀ`).
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct DenoisingAutoencoder {
     params: AutoencoderParams,
     n_visible: usize,
@@ -513,5 +513,49 @@ impl DenoisingAutoencoder {
             }
             Ok((sq_err_sum / (n_vis as f64)).sqrt())
         }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for DenoisingAutoencoder {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawDenoisingAutoencoder {
+            params: AutoencoderParams,
+            n_visible: usize,
+            n_hidden: usize,
+            #[serde(with = "norm_max_serde")]
+            norm_max: Vec<f64>,
+            #[serde(with = "norm_min_serde")]
+            norm_min: Vec<f64>,
+            n_trained: usize,
+            rng: Mt19937,
+            w: Vec<f64>,
+            hbias: Vec<f64>,
+            vbias: Vec<f64>,
+        }
+        let raw = RawDenoisingAutoencoder::deserialize(deserializer)?;
+        let da = Self {
+            params: raw.params,
+            n_visible: raw.n_visible,
+            n_hidden: raw.n_hidden,
+            norm_max: raw.norm_max,
+            norm_min: raw.norm_min,
+            n_trained: raw.n_trained,
+            rng: raw.rng,
+            w: raw.w,
+            hbias: raw.hbias,
+            vbias: raw.vbias,
+            buf_x: Vec::new(),
+            buf_tilde: Vec::new(),
+            buf_y: Vec::new(),
+            buf_lh2: Vec::new(),
+            buf_lh1: Vec::new(),
+        };
+        da.validate().map_err(serde::de::Error::custom)?;
+        Ok(da)
     }
 }
