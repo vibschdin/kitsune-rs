@@ -217,7 +217,7 @@ jobs:
             os: macos-26-intel
             macosx_deployment_target: "10.15"
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: namespace-profile-macos-arm64
             macosx_deployment_target: "11.0"
           - target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -531,7 +531,7 @@ jobs:
           - runner: macos-26-intel
             target: x86_64
             macosx_deployment_target: "10.15"
-          - runner: macos-15
+          - runner: namespace-profile-macos-arm64
             target: aarch64
             macosx_deployment_target: "11.0"
     steps:
