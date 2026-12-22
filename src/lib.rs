@@ -59,6 +59,8 @@
 #![warn(missing_docs)]
 
 pub mod after_image;
+#[cfg(feature = "cli")]
+pub mod cli;
 pub mod error;
 pub mod kitnet;
 pub mod parser;

@@ -254,22 +254,15 @@ def test_python_cli_parity(tmp_path: Path) -> None:
     rc_err = cli_main(["run", str(tmp_path / "does_not_exist.pcap")])
     assert rc_err == 1
 
-    # Negative integer CLI flags are rejected by argparse (exit code 2)
+    # Negative and out-of-usize-range CLI flags are rejected by clap (exit code 2)
     for bad_argv in (
         ["run", str(pcap_path), "--limit", "-1"],
         ["run", str(pcap_path), "--fm-grace", "-1"],
         ["run", str(pcap_path), "--max-ae", "-5"],
         ["extract", str(pcap_path), "--limit", "-1"],
+        ["run", str(pcap_path), "--fm-grace", str(1 << 128), "--quiet"],
     ):
-        with pytest.raises(SystemExit) as exc_info:
-            cli_main(bad_argv)
-        assert exc_info.value.code == 2
-
-    # Out-of-usize-range integer returns exit code 1 cleanly (OverflowError caught)
-    rc_overflow = cli_main(
-        ["run", str(pcap_path), "--fm-grace", str(1 << 128), "--quiet"]
-    )
-    assert rc_overflow == 1
+        assert cli_main(bad_argv) == 2
 
 
 def test_fe_and_netstat_compat(tmp_path: Path) -> None:
@@ -775,20 +768,52 @@ def test_find_rust_cli_binary_resolution(
 
 
 def test_rust_and_python_cli_exact_parity(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import io
     import subprocess
 
     from kitsune_rs._cli import main as cli_main
 
     pcap_path = _make_synthetic_pcap(tmp_path / "parity.pcap", n_benign=45, n_attack=15)
 
-    # 1. -V / --version output matches Rust CLI (`kitsune <version>`)
+    # 1. -V / --version and --help output match Rust CLI (`kitsune <version>`)
     for ver_flag in ("-V", "--version"):
-        with pytest.raises(SystemExit) as exc_info:
-            cli_main([ver_flag])
-        assert exc_info.value.code == 0
+        assert cli_main([ver_flag]) == 0
         assert capsys.readouterr().out.strip() == f"kitsune {kitsune_rs.__version__}"
+
+    assert cli_main(["--help"]) == 0
+    py_help = capsys.readouterr().out
+    assert "Usage: kitsune <COMMAND>" in py_help
+
+    # 1b. Redirected Python stdin ('-') and `python -m kitsune_rs` subprocess stdin
+    pcap_bytes = pcap_path.read_bytes()
+    monkeypatch.setattr(sys, "stdin", io.BytesIO(pcap_bytes))
+    assert cli_main(["extract", "-", "--limit", "3"]) == 0
+    stdin_lines = capsys.readouterr().out.strip().splitlines()
+    assert len(stdin_lines) == 4
+    assert len(stdin_lines[0].split(",")) == 100
+    monkeypatch.undo()
+
+    mod_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "kitsune_rs",
+            "run",
+            "-",
+            "--fm-grace",
+            "10",
+            "--ad-grace",
+            "20",
+        ],
+        input=pcap_bytes,
+        capture_output=True,
+        check=True,
+    )
+    assert b"executed=29" in mod_proc.stderr
 
     # 2. --alert-format accepts case-insensitive aliases (plain, json) and rejects bad
     for fmt_alias in ("plain", "TEXT", "json", "JSONL"):
@@ -824,7 +849,7 @@ def test_rust_and_python_cli_exact_parity(
     if rust_bin is None:
         return
 
-    # Version string parity
+    # Version and help output parity
     rs_ver = subprocess.run(
         [str(rust_bin), "-V"],
         capture_output=True,
@@ -833,6 +858,15 @@ def test_rust_and_python_cli_exact_parity(
         check=True,
     )
     assert rs_ver.stdout.strip() == f"kitsune {kitsune_rs.__version__}"
+
+    rs_help = subprocess.run(
+        [str(rust_bin), "--help"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert rs_help.stdout == py_help
 
     # Text alerts + CSV + opened stderr header parity
     rs_csv = tmp_path / "rust.csv"

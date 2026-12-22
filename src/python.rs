@@ -18,6 +18,8 @@ use pyo3::exceptions::{PyIOError, PyLookupError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
+#[cfg(feature = "cli")]
+use std::io::{Read, Write};
 use std::path::Path;
 
 fn open_packet_source(
@@ -1525,6 +1527,319 @@ impl PyKitsune {
     }
 }
 
+#[cfg(feature = "cli")]
+struct PyTextWriter {
+    stream: Py<PyAny>,
+    pending: Vec<u8>,
+}
+
+#[cfg(feature = "cli")]
+impl PyTextWriter {
+    fn new(stream: Py<PyAny>) -> Self {
+        Self {
+            stream,
+            pending: Vec::new(),
+        }
+    }
+
+    fn write_str_to_py(&self, text: &str) -> io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        Python::attach(|py| {
+            self.stream
+                .bind(py)
+                .call_method1("write", (text,))
+                .map(|_| ())
+                .map_err(|e| io::Error::other(e.to_string()))
+        })
+    }
+}
+
+#[cfg(feature = "cli")]
+impl Write for PyTextWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.pending.is_empty() {
+            match std::str::from_utf8(buf) {
+                Ok(s) => {
+                    self.write_str_to_py(s)?;
+                    return Ok(buf.len());
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&buf[..valid_up_to]) {
+                            self.write_str_to_py(valid)?;
+                        }
+                    }
+                    if err.error_len().is_none() {
+                        self.pending.extend_from_slice(&buf[valid_up_to..]);
+                        return Ok(buf.len());
+                    }
+                    let rest = String::from_utf8_lossy(&buf[valid_up_to..]);
+                    self.write_str_to_py(&rest)?;
+                    return Ok(buf.len());
+                }
+            }
+        }
+
+        self.pending.extend_from_slice(buf);
+        let mut consumed = 0usize;
+        while consumed < self.pending.len() {
+            match std::str::from_utf8(&self.pending[consumed..]) {
+                Ok(s) => {
+                    self.write_str_to_py(s)?;
+                    consumed = self.pending.len();
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) =
+                            std::str::from_utf8(&self.pending[consumed..consumed + valid_up_to])
+                        {
+                            self.write_str_to_py(valid)?;
+                        }
+                        consumed += valid_up_to;
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        self.write_str_to_py("\u{FFFD}")?;
+                        consumed += invalid_len;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if consumed > 0 {
+            self.pending.drain(..consumed);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            let lossy = String::from_utf8_lossy(&self.pending).into_owned();
+            self.pending.clear();
+            self.write_str_to_py(&lossy)?;
+        }
+        Python::attach(|py| {
+            let bound = self.stream.bind(py);
+            if bound.hasattr("flush").unwrap_or(false) {
+                bound
+                    .call_method0("flush")
+                    .map(|_| ())
+                    .map_err(|e| io::Error::other(e.to_string()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[cfg(feature = "cli")]
+enum CliWriter {
+    NativeStdout(io::Stdout),
+    NativeStderr(io::Stderr),
+    Python(PyTextWriter),
+    Sink(io::Sink),
+}
+
+#[cfg(feature = "cli")]
+impl Write for CliWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::NativeStdout(w) => w.write(buf),
+            Self::NativeStderr(w) => w.write(buf),
+            Self::Python(w) => w.write(buf),
+            Self::Sink(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::NativeStdout(w) => w.flush(),
+            Self::NativeStderr(w) => w.flush(),
+            Self::Python(w) => w.flush(),
+            Self::Sink(w) => w.flush(),
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
+struct PyByteReader {
+    stream: Py<PyAny>,
+    is_binary: bool,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+#[cfg(feature = "cli")]
+impl PyByteReader {
+    fn new(stream: Py<PyAny>, is_binary: bool) -> Self {
+        Self {
+            stream,
+            is_binary,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
+impl Read for PyByteReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos < self.buf.len() {
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.buf.clear();
+        self.pos = 0;
+
+        let to_read = out.len().max(65536);
+        let chunk: Vec<u8> = Python::attach(|py| {
+            let bound = self.stream.bind(py);
+            let data = bound
+                .call_method1("read", (to_read,))
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            if self.is_binary {
+                data.extract::<Vec<u8>>()
+                    .map_err(|e| io::Error::other(e.to_string()))
+            } else if let Ok(bytes) = data.extract::<Vec<u8>>() {
+                Ok(bytes)
+            } else {
+                let s = data
+                    .extract::<String>()
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                Ok(s.into_bytes())
+            }
+        })?;
+
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        let n = chunk.len().min(out.len());
+        out[..n].copy_from_slice(&chunk[..n]);
+        if n < chunk.len() {
+            self.buf = chunk;
+            self.pos = n;
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(feature = "cli")]
+enum CliReader {
+    NativeStdin(io::Stdin),
+    Python(PyByteReader),
+    Empty(io::Empty),
+}
+
+#[cfg(feature = "cli")]
+impl Read for CliReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::NativeStdin(r) => r.read(buf),
+            Self::Python(r) => r.read(buf),
+            Self::Empty(r) => r.read(buf),
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
+fn build_cli_writer(
+    py: Python<'_>,
+    attr: &str,
+    orig_attr: &str,
+    is_stdout: bool,
+) -> PyResult<CliWriter> {
+    let sys = py.import("sys")?;
+    let stream = sys.getattr(attr)?;
+    if stream.is_none() {
+        return Ok(CliWriter::Sink(io::sink()));
+    }
+    let orig = sys.getattr(orig_attr)?;
+    if stream.is(&orig) {
+        let _ = stream.call_method0("flush");
+        return Ok(if is_stdout {
+            CliWriter::NativeStdout(io::stdout())
+        } else {
+            CliWriter::NativeStderr(io::stderr())
+        });
+    }
+    Ok(CliWriter::Python(PyTextWriter::new(stream.unbind())))
+}
+
+#[cfg(feature = "cli")]
+fn build_cli_reader(py: Python<'_>) -> PyResult<CliReader> {
+    let sys = py.import("sys")?;
+    let stream = sys.getattr("stdin")?;
+    if stream.is_none() {
+        return Ok(CliReader::Empty(io::empty()));
+    }
+    let orig = sys.getattr("__stdin__")?;
+    if stream.is(&orig) {
+        return Ok(CliReader::NativeStdin(io::stdin()));
+    }
+    if let Ok(buffer) = stream.getattr("buffer") {
+        if !buffer.is_none() {
+            return Ok(CliReader::Python(PyByteReader::new(buffer.unbind(), true)));
+        }
+    }
+    Ok(CliReader::Python(PyByteReader::new(stream.unbind(), false)))
+}
+
+/// Runs the shared native Rust `kitsune` CLI with the given arguments (excluding `argv[0]`).
+#[cfg(feature = "cli")]
+#[pyfunction]
+fn _run_cli(py: Python<'_>, argv: Vec<String>) -> PyResult<i32> {
+    let mut stdin = build_cli_reader(py)?;
+    let mut stdout = build_cli_writer(py, "stdout", "__stdout__", true)?;
+    let mut stderr = build_cli_writer(py, "stderr", "__stderr__", false)?;
+
+    let mut full_args = Vec::with_capacity(argv.len() + 1);
+    full_args.push(std::ffi::OsString::from("kitsune"));
+    full_args.extend(argv.into_iter().map(std::ffi::OsString::from));
+
+    let mut interrupt_err: Option<PyErr> = None;
+    let outcome = py.detach(|| {
+        let mut check_interrupt = || {
+            Python::attach(|py| match py.check_signals() {
+                Ok(()) => false,
+                Err(err) => {
+                    interrupt_err = Some(err);
+                    true
+                }
+            })
+        };
+        crate::cli::run_with_io(
+            full_args,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+            &mut check_interrupt,
+        )
+    });
+
+    let _ = stdout.flush();
+    let _ = stderr.flush();
+
+    if let Some(err) = interrupt_err {
+        return Err(err);
+    }
+    match outcome {
+        crate::cli::CliOutcome::Exit(code) => Ok(code),
+        crate::cli::CliOutcome::Interrupted => Ok(130),
+    }
+}
+
 /// Native Rust extension module (`kitsune_rs._kitsune_rs`).
 #[pymodule]
 fn _kitsune_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1537,5 +1852,7 @@ fn _kitsune_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyIncStatDB>()?;
     m.add_class::<PyCorClust>()?;
     m.add_class::<PyDenoisingAutoencoder>()?;
+    #[cfg(feature = "cli")]
+    m.add_function(wrap_pyfunction!(_run_cli, m)?)?;
     Ok(())
 }

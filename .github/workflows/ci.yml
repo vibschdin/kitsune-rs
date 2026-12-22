@@ -43,7 +43,7 @@ jobs:
         run: |
           cargo clippy --locked --all-targets --features cli,serde,python -- -D warnings
           cargo clippy --locked --no-default-features --all-targets -- -D warnings
-          cargo clippy --locked --no-default-features --lib --features extension-module,abi3,serde -- -D warnings
+          cargo clippy --locked --no-default-features --lib --features extension-module,abi3,serde,cli -- -D warnings
       - name: Check independent Rust feature combinations
         run: |
           cargo check --locked --no-default-features --features cli

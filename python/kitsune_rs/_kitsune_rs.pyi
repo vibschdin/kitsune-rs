@@ -9,6 +9,8 @@ from numpy.typing import NDArray
 
 __version__: str
 
+def _run_cli(argv: Sequence[str]) -> int: ...
+
 ArrayLike1D: TypeAlias = NDArray[np.float64] | Sequence[float]
 PathLike: TypeAlias = str | os.PathLike[str]
 FeatureModeStr: TypeAlias = Literal["compat", "paper"]
