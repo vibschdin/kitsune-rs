@@ -3,7 +3,6 @@ name = "kitsune-rs"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
-authors = ["vibschdin <370669783+vibschdin@users.noreply.github.com>"]
 description = "High-performance Rust implementation of Kitsune: an online, unsupervised network intrusion detection system (NIDS) based on an ensemble of autoencoders (AfterImage + KitNET)."
 license = "MIT"
 readme = "README.md"
