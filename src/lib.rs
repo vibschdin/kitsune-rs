@@ -6,6 +6,7 @@
 //! > Yisroel Mirsky, Tomer Doitshman, Yuval Elovici, and Asaf Shabtai,
 //! > *"Kitsune: An Ensemble of Autoencoders for Online Network Intrusion Detection"*,
 //! > Network and Distributed System Security Symposium (NDSS), 2018.
+//! > ([DOI](https://doi.org/10.14722/ndss.2018.23204) · [arXiv:1802.09089](https://arxiv.org/abs/1802.09089))
 //!
 //! ## Architecture
 //!

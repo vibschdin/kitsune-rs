@@ -14,6 +14,7 @@ A high-performance, pure-Rust implementation of **[Kitsune](https://github.com/y
 > Yisroel Mirsky, Tomer Doitshman, Yuval Elovici, and Asaf Shabtai,
 > "Kitsune: An Ensemble of Autoencoders for Online Network Intrusion Detection,"
 > in _Proceedings of the 25th Annual Network and Distributed System Security Symposium (NDSS)_, 2018.
+> ([DOI](https://doi.org/10.14722/ndss.2018.23204) · [arXiv:1802.09089](https://arxiv.org/abs/1802.09089))
 
 `kitsune-rs` can be used in three ways:
 
