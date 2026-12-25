@@ -187,6 +187,11 @@ impl KitNET {
             .is_none()
             .then(|| CorClust::new(cfg.n_features));
 
+        let scratch_cap = match cfg.feature_map.as_ref() {
+            Some(fmap) => fmap.iter().map(Vec::len).max().unwrap_or(0),
+            None => m.min(cfg.n_features),
+        };
+
         let mut detector = Self {
             n: cfg.n_features,
             m,
@@ -208,7 +213,7 @@ impl KitNET {
             output_layer: None,
             max_train_rmse: 0.0,
             log_normal: LogNormalCalibrator::new(),
-            scratch_sub: Vec::with_capacity(m),
+            scratch_sub: Vec::with_capacity(scratch_cap),
             scratch_l1: Vec::new(),
         };
 
@@ -797,13 +802,18 @@ impl<'de> serde::Deserialize<'de> for KitNET {
             output_layer: raw.output_layer,
             max_train_rmse: raw.max_train_rmse,
             log_normal: raw.log_normal,
-            scratch_sub: Vec::with_capacity(raw.m),
+            scratch_sub: Vec::new(),
             scratch_l1: Vec::new(),
         };
         detector.validate().map_err(serde::de::Error::custom)?;
         if detector.feature_map.is_some() {
             detector.fm = None;
         }
+        let scratch_cap = match detector.feature_map.as_ref() {
+            Some(fmap) => fmap.iter().map(Vec::len).max().unwrap_or(0),
+            None => detector.m.min(detector.n),
+        };
+        detector.scratch_sub.reserve(scratch_cap);
         Ok(detector)
     }
 }

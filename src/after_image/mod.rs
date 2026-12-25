@@ -155,7 +155,12 @@ impl IncStat {
             self.cur_mean = if self.w == 0.0 {
                 0.0
             } else {
-                self.cf1 / self.w
+                let m = self.cf1 / self.w;
+                if m.is_finite() {
+                    m
+                } else {
+                    0.0
+                }
             };
         }
         self.cur_mean
@@ -171,7 +176,8 @@ impl IncStat {
             } else {
                 self.cf2 / self.w
             };
-            self.cur_var = (raw - m * m).abs();
+            let diff = raw - m * m;
+            self.cur_var = if diff.is_finite() { diff.abs() } else { 0.0 };
         }
         self.cur_var
     }
@@ -190,7 +196,7 @@ impl IncStat {
         };
         let diff = raw - m * m;
         let scale = raw.abs() + m * m;
-        if diff <= 1e-12 * scale {
+        if !diff.is_finite() || diff <= 1e-12 * scale {
             0.0
         } else {
             diff
@@ -483,6 +489,13 @@ impl IncStatDB {
         Ok(())
     }
 
+    /// Returns `true` if automatic lowest-weight eviction on capacity full is enabled.
+    #[cfg(all(feature = "cli", feature = "serde"))]
+    #[inline]
+    pub(crate) fn evict_on_full(&self) -> bool {
+        self.evict_on_full
+    }
+
     /// Configured maximum number of 1D stream entries.
     #[inline]
     pub fn limit(&self) -> usize {
@@ -653,8 +666,13 @@ impl IncStatDB {
 
     /// Single-pass exact sweep for small tables (`stats.len() <= 256`):
     /// decays all entries, removes any with `w <= cutoff_weight`, and optionally
-    /// evicts the lowest-weight live entry if still at/above `limit`.
-    fn ensure_capacity_exact(&mut self, cur_time: f64, protected: Option<usize>) {
+    /// evicts the lowest-weight live entry if still above `target_max`.
+    fn ensure_capacity_exact(
+        &mut self,
+        cur_time: f64,
+        protected: Option<usize>,
+        target_max: usize,
+    ) {
         let mut to_remove = Vec::new();
         let mut best_idx = None;
         let mut best_w = f64::INFINITY;
@@ -679,7 +697,7 @@ impl IncStatDB {
             self.remove_stat_at(idx);
         }
 
-        if self.total_entries >= self.limit {
+        if self.total_entries > target_max {
             if let Some(idx) = best_idx {
                 self.remove_stat_at(idx);
             }
@@ -688,8 +706,8 @@ impl IncStatDB {
 
     /// Bounded O(1) clock-sampled eviction for large tables (`stats.len() > 256`) under flood:
     /// inspects up to `SAMPLE_LIVE` live slots starting from `evict_cursor`, removes any
-    /// expired entries encountered, and if still full evicts the lowest-weight sampled slot.
-    fn evict_clock_sampled(&mut self, cur_time: f64, protected: Option<usize>) {
+    /// expired entries encountered, and if still above `target_max` evicts the lowest-weight sampled slot.
+    fn evict_clock_sampled(&mut self, cur_time: f64, protected: Option<usize>, target_max: usize) {
         const SAMPLE_LIVE: usize = 64;
         let len = self.stats.len();
         if len == 0 {
@@ -732,7 +750,7 @@ impl IncStatDB {
             self.remove_stat_at(idx);
         }
 
-        if self.total_entries >= self.limit {
+        if self.total_entries > target_max {
             if let Some(idx) = best_idx {
                 self.remove_stat_at(idx);
             } else {
@@ -750,6 +768,35 @@ impl IncStatDB {
         }
     }
 
+    /// If `evict_on_full` is enabled and `total_entries > limit` (e.g., after shrinking
+    /// capacity or applying `--max-entries` to a restored snapshot), evicts expired /
+    /// lowest-weight entries until `total_entries <= limit`.
+    pub(crate) fn enforce_limit_if_evicting(&mut self) {
+        if !self.evict_on_full || self.total_entries <= self.limit {
+            return;
+        }
+        let max_ts = self
+            .stats
+            .iter()
+            .flatten()
+            .map(|s| s.last_timestamp)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !max_ts.is_finite() {
+            return;
+        }
+        while self.total_entries > self.limit {
+            let before = self.total_entries;
+            if self.stats.len() <= 256 {
+                self.ensure_capacity_exact(max_ts, None, self.limit);
+            } else {
+                self.evict_clock_sampled(max_ts, None, self.limit);
+            }
+            if self.total_entries >= before {
+                break;
+            }
+        }
+    }
+
     fn ensure_capacity(
         &mut self,
         id: &str,
@@ -761,13 +808,14 @@ impl IncStatDB {
             return Ok(());
         }
         if self.limit > 0 && (self.evict_on_full || self.cutoff_weight.is_some()) {
+            let target_max = self.limit - 1;
             loop {
                 let before = self.total_entries;
                 if self.stats.len() <= 256 {
-                    self.ensure_capacity_exact(cur_time, protected);
+                    self.ensure_capacity_exact(cur_time, protected, target_max);
                 } else if self.evict_on_full {
                     // O(1) bounded clock-sampled cleanup + eviction prevents CPU-DoS under IP floods
-                    self.evict_clock_sampled(cur_time, protected);
+                    self.evict_clock_sampled(cur_time, protected, target_max);
                 } else if let Some(cw) = self.cutoff_weight {
                     self.clean_old_records_except(cw, cur_time, protected);
                 }
@@ -1057,12 +1105,22 @@ impl IncStatDB {
         let pair = self.cov(cov_idx).stats;
         // Radius: sqrt(var0^2 + var1^2) (Paper Table I & AfterImage.py line 89-92)
         let (v0, v1) = self.pair_vars(pair);
-        let radius = (v0 * v0 + v1 * v1).sqrt();
+        let raw_rad = (v0 * v0 + v1 * v1).sqrt();
+        let radius = if raw_rad.is_finite() {
+            raw_rad
+        } else {
+            v0.hypot(v1)
+        };
 
         // Magnitude: sqrt(mean0^2 + mean1^2)
         let m0 = self.stat_mut(pair[0]).mean();
         let m1 = self.stat_mut(pair[1]).mean();
-        let magnitude = (m0 * m0 + m1 * m1).sqrt();
+        let raw_mag = (m0 * m0 + m1 * m1).sqrt();
+        let magnitude = if raw_mag.is_finite() {
+            raw_mag
+        } else {
+            m0.hypot(m1)
+        };
 
         let [cov_val, pcc] = self.cov_stats1_from_vars(cov_idx, v0, v1);
         [radius, magnitude, cov_val, pcc]

@@ -238,6 +238,24 @@ impl NetStat {
         self.max_entries
     }
 
+    #[cfg(all(feature = "cli", feature = "serde"))]
+    #[inline]
+    pub(crate) fn cleanup_interval(&self) -> Option<usize> {
+        self.cleanup_interval
+    }
+
+    #[cfg(all(feature = "cli", feature = "serde"))]
+    #[inline]
+    pub(crate) fn cutoff_weight(&self) -> f64 {
+        self.cutoff_weight
+    }
+
+    #[cfg(all(feature = "cli", feature = "serde"))]
+    #[inline]
+    pub(crate) fn evict_on_full(&self) -> bool {
+        self.ht_h.evict_on_full()
+    }
+
     fn partition_budget<const N: usize>(
         budget: usize,
         pcts: [u128; N],
@@ -269,6 +287,14 @@ impl NetStat {
         caps
     }
 
+    fn enforce_limits_if_evicting(&mut self) {
+        self.ht_mi.enforce_limit_if_evicting();
+        self.ht_src.enforce_limit_if_evicting();
+        self.ht_h.enforce_limit_if_evicting();
+        self.ht_jit.enforce_limit_if_evicting();
+        self.ht_hp.enforce_limit_if_evicting();
+    }
+
     fn apply_max_entries(&mut self, budget: usize) {
         match self.mode {
             AfterImageMode::Paper => {
@@ -292,6 +318,7 @@ impl NetStat {
                 self.ht_hp.set_limit(caps[3]);
             }
         }
+        self.enforce_limits_if_evicting();
     }
 
     /// Configures periodic decayed-record cleanup and on-full eviction across all tables
@@ -331,6 +358,9 @@ impl NetStat {
         self.ht_src.set_eviction_policy(cw, evict_on_full)?;
         self.ht_h.set_eviction_policy(cw, evict_on_full)?;
         self.ht_hp.set_eviction_policy(cw, evict_on_full)?;
+        if evict_on_full {
+            self.enforce_limits_if_evicting();
+        }
         Ok(())
     }
 

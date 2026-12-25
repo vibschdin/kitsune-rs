@@ -172,11 +172,12 @@ where
         )));
     }
 
+    let view = x_batch.as_array();
     let owned;
-    let flat = match x_batch.as_slice() {
-        Ok(slice) => slice,
-        Err(_) => {
-            owned = x_batch.as_array().iter().copied().collect::<Vec<f64>>();
+    let flat = match view.as_slice() {
+        Some(slice) => slice,
+        None => {
+            owned = view.iter().copied().collect::<Vec<f64>>();
             owned.as_slice()
         }
     };

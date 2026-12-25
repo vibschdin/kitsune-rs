@@ -11,6 +11,28 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
+#[inline]
+fn normalize_value(xi: f64, min: f64, max: f64) -> f64 {
+    let diff = xi - min;
+    let denom = (max - min) + NORM_EPS;
+    if diff.is_finite() && denom.is_finite() {
+        let xn = diff / denom;
+        if xn.is_finite() {
+            return xn;
+        }
+    }
+    let half_diff = xi * 0.5 - min * 0.5;
+    let half_denom = (max * 0.5 - min * 0.5) + (NORM_EPS * 0.5);
+    let xn = half_diff / half_denom;
+    if xn.is_finite() {
+        xn
+    } else if half_diff.is_sign_positive() {
+        f64::MAX
+    } else {
+        -f64::MAX
+    }
+}
+
 /// Hyperparameters for a [`DenoisingAutoencoder`] (`dA_params` in `KitNET/dA.py`).
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -335,7 +357,7 @@ impl DenoisingAutoencoder {
             if xi < self.norm_min[i] {
                 self.norm_min[i] = xi;
             }
-            let xn = (xi - self.norm_min[i]) / (self.norm_max[i] - self.norm_min[i] + NORM_EPS);
+            let xn = normalize_value(xi, self.norm_min[i], self.norm_max[i]);
             self.buf_x[i] = xn;
             if let Some(rng) = self.rng.as_mut() {
                 self.buf_tilde[i] = rng.bernoulli(1.0 - corrupt) * xn;
@@ -467,18 +489,37 @@ impl DenoisingAutoencoder {
         y.copy_from_slice(&self.hbias);
 
         for i in 0..n_vis {
-            let xn = (x[i] - self.norm_min[i]) / (self.norm_max[i] - self.norm_min[i] + NORM_EPS);
+            let xn = normalize_value(x[i], self.norm_min[i], self.norm_max[i]);
             x_norm[i] = xn;
             let w_row = &self.w[i * n_hid..(i + 1) * n_hid];
             for j in 0..n_hid {
                 y[j] += xn * w_row[j];
             }
         }
-        for yj in y.iter_mut() {
+        for (j, yj) in y.iter_mut().enumerate() {
+            if yj.is_nan() {
+                let scale = x_norm[..n_vis]
+                    .iter()
+                    .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                if scale > 0.0 {
+                    let mut scaled_dot = self.hbias[j] / scale;
+                    for (i, &xn) in x_norm[..n_vis].iter().enumerate() {
+                        scaled_dot += (xn / scale) * self.w[i * n_hid + j];
+                    }
+                    *yj = if scaled_dot == 0.0 {
+                        self.hbias[j]
+                    } else {
+                        scaled_dot * scale
+                    };
+                } else {
+                    *yj = self.hbias[j];
+                }
+            }
             *yj = sigmoid(*yj);
         }
 
         let mut sq_err_sum = 0.0;
+        let mut max_abs_err = 0.0_f64;
         for i in 0..n_vis {
             let w_row = &self.w[i * n_hid..(i + 1) * n_hid];
             let mut dot = self.vbias[i];
@@ -487,9 +528,23 @@ impl DenoisingAutoencoder {
             }
             let zi = sigmoid(dot);
             let err = x_norm[i] - zi;
+            x_norm[i] = err;
+            let abs_err = err.abs();
+            if abs_err > max_abs_err {
+                max_abs_err = abs_err;
+            }
             sq_err_sum += err * err;
         }
-        (sq_err_sum / (n_vis as f64)).sqrt()
+        if sq_err_sum.is_finite() {
+            (sq_err_sum / (n_vis as f64)).sqrt()
+        } else {
+            let mut scaled_sum = 0.0;
+            for &err in &x_norm[..n_vis] {
+                let s = err / max_abs_err;
+                scaled_sum += s * s;
+            }
+            max_abs_err * (scaled_sum / (n_vis as f64)).sqrt()
+        }
     }
 }
 

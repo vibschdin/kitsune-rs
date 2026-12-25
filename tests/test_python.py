@@ -1299,3 +1299,163 @@ def test_audit_regressions_lambdas_limits_fe_eviction_csv_and_signals(
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0.0)
             signal.signal(signal.SIGALRM, prev_handler)
+
+
+def test_fortran_batch_huge_m_overflow_and_load_state_overrides(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from kitsune_rs._cli import main as cli_main
+
+    # 1. KitNET.process_batch & execute_batch match exactly across C, Fortran,
+    #    transposed, and strided 2D NumPy layouts
+    rng = np.random.default_rng(7)
+    x_c = rng.normal(size=(40, 4)).astype(np.float64)
+    x_f = np.asfortranarray(x_c)
+    x_t = np.ascontiguousarray(x_c.T).T
+    x_strided = np.repeat(x_c, 2, axis=0)[::2]
+    assert x_f.flags["F_CONTIGUOUS"] and not x_f.flags["C_CONTIGUOUS"]
+    assert x_t.flags["F_CONTIGUOUS"] and not x_t.flags["C_CONTIGUOUS"]
+    assert not x_strided.flags["C_CONTIGUOUS"] and not x_strided.flags["F_CONTIGUOUS"]
+
+    def _run_batch(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        kn = KitNET(4, max_autoencoder_size=2, fm_grace_period=5, ad_grace_period=10)
+        s_proc = kn.process_batch(arr)
+        s_exec = kn.execute_batch(arr[:10])
+        return s_proc, s_exec
+
+    ref_proc, ref_exec = _run_batch(x_c)
+    for alt in (x_f, x_t, x_strided):
+        assert np.array_equal(alt, x_c)
+        alt_proc, alt_exec = _run_batch(alt)
+        np.testing.assert_allclose(alt_proc, ref_proc, rtol=0, atol=1e-15)
+        np.testing.assert_allclose(alt_exec, ref_exec, rtol=0, atol=1e-15)
+
+    # 2. Huge max_autoencoder_size (constructor & JSON) does not OOM/abort
+    kn_huge_m = KitNET(
+        4, max_autoencoder_size=10**18, fm_grace_period=2, ad_grace_period=4
+    )
+    for i in range(8):
+        assert np.isfinite(kn_huge_m.process([float(i), 1.0, 2.0, 3.0]))
+    d_huge = json.loads(kn_huge_m.to_json())
+    d_huge["m"] = 10**18
+    kn_huge_restored = KitNET.from_json(json.dumps(d_huge))
+    assert kn_huge_restored.m == 10**18
+    assert np.isfinite(kn_huge_restored.score([1.0, 1.0, 2.0, 3.0]))
+
+    # 3. Overflow-safe autoencoder execution, extreme training range, and NetStat
+    kn_ovf = KitNET(
+        4,
+        max_autoencoder_size=2,
+        fm_grace_period=0,
+        ad_grace_period=5,
+        feature_map=[[0, 1], [2, 3]],
+    )
+    for _ in range(6):
+        assert kn_ovf.process([1.0, 0.0, 2.0, 3.0]) == 0.0
+    for spike in ([1.0, 1e150, 2.0, 3.0], [1e308, -1e308, 1e308, -1e308]):
+        score = kn_ovf.execute(spike)
+        assert np.isfinite(score) and score > 0.0
+
+    kn_wide = KitNET(
+        2,
+        max_autoencoder_size=2,
+        fm_grace_period=0,
+        ad_grace_period=3,
+        feature_map=[[0, 1]],
+    )
+    for row in ([-1e308, 0.0], [1e308, 1.0], [0.0, 0.5], [1e308, 0.25]):
+        assert kn_wide.process(row) == 0.0
+    assert np.isfinite(kn_wide.execute([0.0, 0.5]))
+
+    ns = NetStat(mode="compat")
+    v_big = ns.update_get_stats(
+        0,
+        "00:11:22:33:44:55",
+        "aa:bb:cc:dd:ee:ff",
+        "10.0.0.1",
+        "80",
+        "10.0.0.2",
+        "443",
+        1e200,
+        1.0,
+    )
+    assert np.all(np.isfinite(v_big))
+
+    # 4. Python CLI --load-state honors --max-entries / --evict-on-full and
+    #    rejects conflicting or invalid flags
+    tsv_path = tmp_path / "flood.tsv"
+    state_path = tmp_path / "state.json"
+    rows = [
+        "frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\t"
+        "tcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\t"
+        "icmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\t"
+        "arp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst"
+    ]
+    for i in range(40):
+        rows.append(
+            f"{1700000000.0 + i * 0.001:.3f}\t64\t00:11:22:33:44:55\t"
+            f"aa:bb:cc:dd:ee:ff\t10.0.0.{i + 1}\t10.0.1.1\t{10000 + i}\t443\t"
+            "\t\t\t\t\t\t\t\t\t\t"
+        )
+    tsv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    assert (
+        cli_main(
+            [
+                "run",
+                str(tsv_path),
+                "--mode",
+                "paper",
+                "--lambdas",
+                "5,1",
+                "--fm-grace",
+                "2",
+                "--ad-grace",
+                "4",
+                "--save-state",
+                str(state_path),
+                "--quiet",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert (
+        cli_main(
+            [
+                "run",
+                str(tsv_path),
+                "--load-state",
+                str(state_path),
+                "--max-entries",
+                "20",
+                "--evict-on-full",
+                "--cleanup-interval",
+                "10",
+            ]
+        )
+        == 0
+    )
+    err_out = capsys.readouterr().err
+    fe_entries = int(err_out.split("fe_entries=")[1].split()[0])
+    assert fe_entries <= 20
+
+    for bad_cli in (
+        ["run", str(tsv_path), "--load-state", str(state_path), "--mode", "compat"],
+        ["run", str(tsv_path), "--load-state", str(state_path), "--lambdas", "5,0.1"],
+        ["run", str(tsv_path), "--load-state", str(state_path), "--max-entries", "5"],
+        [
+            "run",
+            str(tsv_path),
+            "--load-state",
+            str(state_path),
+            "--cleanup-interval",
+            "0",
+        ],
+        ["run", str(tsv_path), "--load-state", str(state_path), "--host-limit", "32"],
+    ):
+        assert cli_main(bad_cli) == 1
+        capsys.readouterr()

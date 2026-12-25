@@ -2014,3 +2014,267 @@ frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.
         );
     }
 }
+
+#[test]
+fn test_kitnet_huge_m_overflow_guards_and_cli_load_state_overrides() {
+    // 1. Huge max_autoencoder_size (m) in constructor and JSON does not OOM
+    let mut kn_huge_m = kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig {
+        max_autoencoder_size: usize::MAX,
+        fm_grace_period: Some(2),
+        ad_grace_period: 4,
+        ..kitsune_rs::KitNetConfig::new(4)
+    })
+    .unwrap();
+    for i in 0..8 {
+        let s = kn_huge_m
+            .process(&[i as f64, (i % 3) as f64, 1.0, 2.0])
+            .unwrap();
+        assert!(s.is_finite());
+    }
+    assert_eq!(kn_huge_m.num_autoencoders(), 1);
+
+    #[cfg(feature = "serde")]
+    {
+        let mut val: serde_json::Value =
+            serde_json::from_str(&kn_huge_m.to_json().unwrap()).unwrap();
+        val["m"] = serde_json::json!(usize::MAX);
+        let restored = KitNET::from_json(&val.to_string()).unwrap();
+        assert_eq!(restored.max_autoencoder_size(), usize::MAX);
+        assert!(restored.score(&[1.0, 2.0, 1.0, 2.0]).unwrap().is_finite());
+    }
+
+    // 2. Autoencoder & KitNET stay finite under extreme constant-feature spikes & wide training range
+    let mut kn_ovf = kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig {
+        max_autoencoder_size: 2,
+        fm_grace_period: Some(0),
+        ad_grace_period: 5,
+        feature_map: Some(vec![vec![0, 1], vec![2, 3]]),
+        ..kitsune_rs::KitNetConfig::new(4)
+    })
+    .unwrap();
+    for _ in 0..6 {
+        assert_eq!(kn_ovf.process(&[1.0, 0.0, 2.0, 3.0]).unwrap(), 0.0);
+    }
+    for spike in [
+        [1.0, 1e150, 2.0, 3.0],
+        [1.0, 1e300, -1e300, 3.0],
+        [1e308, -1e308, 1e308, -1e308],
+    ] {
+        let s = kn_ovf.execute(&spike).unwrap();
+        assert!(
+            s.is_finite() && s > 0.0,
+            "expected finite positive RMSE, got {s}"
+        );
+    }
+
+    let mut kn_wide = kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig {
+        max_autoencoder_size: 2,
+        fm_grace_period: Some(0),
+        ad_grace_period: 4,
+        feature_map: Some(vec![vec![0, 1]]),
+        ..kitsune_rs::KitNetConfig::new(2)
+    })
+    .unwrap();
+    for x in [
+        [-1e308, 0.0],
+        [1e308, 1.0],
+        [0.0, 0.5],
+        [-1e308, 0.25],
+        [1e308, 0.75],
+    ] {
+        assert_eq!(kn_wide.process(&x).unwrap(), 0.0);
+    }
+    let wide_score = kn_wide.execute(&[0.0, 0.5]).unwrap();
+    assert!(
+        wide_score.is_finite(),
+        "wide training poisoned weights: {wide_score}"
+    );
+
+    // 3. Direct NetStat extreme datagram_size stays finite (no NaN/inf variance or radius)
+    for mode in [AfterImageMode::Compat, AfterImageMode::Paper] {
+        let mut ns = NetStat::default().with_mode(mode);
+        let v1 = ns
+            .update_get_stats(
+                "00:11:22:33:44:55",
+                "aa:bb:cc:dd:ee:ff",
+                "10.0.0.1",
+                "80",
+                "10.0.0.2",
+                "443",
+                1e200,
+                1.0,
+            )
+            .unwrap();
+        assert!(
+            v1.iter().all(|x| x.is_finite()),
+            "mode={mode:?} emitted non-finite features"
+        );
+    }
+
+    // 4. CLI --load-state applies runtime anti-DoS overrides and rejects conflicting/invalid flags
+    #[cfg(all(feature = "cli", feature = "serde"))]
+    {
+        use kitsune_rs::cli::{run_with_io, CliOutcome};
+        use std::io;
+
+        let mut tsv = String::from(
+            "frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst\n",
+        );
+        for i in 0..40u32 {
+            tsv.push_str(&format!(
+                "{:.3}\t64\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.{}\t10.0.1.1\t{}\t443\t\t\t\t\t\t\t\t\t\t\t\n",
+                1_700_000_000.0 + (i as f64) * 0.001,
+                i + 1,
+                10_000 + i
+            ));
+        }
+
+        let state_path = std::env::temp_dir().join(format!(
+            "kitsune_rs_load_state_overrides_{}.json",
+            std::process::id()
+        ));
+        let state_str = state_path.to_str().unwrap().to_string();
+
+        let run_cli = |args: &[&str]| -> (CliOutcome, String) {
+            let mut stdin = io::Cursor::new(tsv.as_bytes());
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut never_interrupt = || false;
+            let outcome = run_with_io(
+                args.iter().copied(),
+                &mut stdin,
+                &mut stdout,
+                &mut stderr,
+                &mut never_interrupt,
+            );
+            (outcome, String::from_utf8_lossy(&stderr).into_owned())
+        };
+
+        // Save an uncapped paper-mode snapshot with custom lambdas
+        let (rc_save, err_save) = run_cli(&[
+            "kitsune",
+            "run",
+            "-",
+            "--mode",
+            "paper",
+            "--lambdas",
+            "5,1",
+            "--fm-grace",
+            "2",
+            "--ad-grace",
+            "4",
+            "--save-state",
+            &state_str,
+        ]);
+        assert_eq!(rc_save, CliOutcome::Exit(0), "save stderr: {err_save}");
+
+        // Reload with --max-entries 20 --evict-on-full: entry count must stay <= 20
+        let (rc_cap, err_cap) = run_cli(&[
+            "kitsune",
+            "run",
+            "-",
+            "--load-state",
+            &state_str,
+            "--max-entries",
+            "20",
+            "--evict-on-full",
+            "--cleanup-interval",
+            "10",
+            "--cutoff-weight",
+            "0.01",
+        ]);
+        assert_eq!(rc_cap, CliOutcome::Exit(0), "cap stderr: {err_cap}");
+        let fe_entries: usize = err_cap
+            .split("fe_entries=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .expect("fe_entries in summary");
+        assert!(
+            fe_entries <= 20,
+            "expected --max-entries 20 to bound loaded state, got fe_entries={fe_entries} ({err_cap})"
+        );
+
+        // Matching --mode and --lambdas succeed
+        let (rc_match, err_match) = run_cli(&[
+            "kitsune",
+            "run",
+            "-",
+            "--load-state",
+            &state_str,
+            "--mode",
+            "paper",
+            "--lambdas",
+            "5,1",
+            "--quiet",
+        ]);
+        assert_eq!(rc_match, CliOutcome::Exit(0), "match stderr: {err_match}");
+
+        // Conflicting --mode, conflicting --lambdas, invalid --max-entries, --cleanup-interval 0,
+        // negative --cutoff-weight, and --host-limit must all fail cleanly with exit code 1
+        for bad_args in [
+            vec![
+                "kitsune",
+                "run",
+                "-",
+                "--load-state",
+                &state_str,
+                "--mode",
+                "compat",
+            ],
+            vec![
+                "kitsune",
+                "run",
+                "-",
+                "--load-state",
+                &state_str,
+                "--lambdas",
+                "5,0.1",
+            ],
+            vec![
+                "kitsune",
+                "run",
+                "-",
+                "--load-state",
+                &state_str,
+                "--max-entries",
+                "5",
+            ],
+            vec![
+                "kitsune",
+                "run",
+                "-",
+                "--load-state",
+                &state_str,
+                "--cleanup-interval",
+                "0",
+            ],
+            vec![
+                "kitsune",
+                "run",
+                "-",
+                "--load-state",
+                &state_str,
+                "--cutoff-weight=-1",
+            ],
+            vec![
+                "kitsune",
+                "run",
+                "-",
+                "--load-state",
+                &state_str,
+                "--host-limit",
+                "32",
+            ],
+        ] {
+            let (rc_bad, err_bad) = run_cli(&bad_args);
+            assert_eq!(
+                rc_bad,
+                CliOutcome::Exit(1),
+                "expected exit 1 for {bad_args:?}, got {rc_bad:?} ({err_bad})"
+            );
+        }
+
+        let _ = std::fs::remove_file(&state_path);
+    }
+}

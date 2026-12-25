@@ -11,7 +11,9 @@ use crate::{
 };
 #[cfg(feature = "serde")]
 use crate::{KitNET, KitsuneSnapshot};
-use clap::{Parser, Subcommand};
+#[cfg(feature = "serde")]
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufWriter, Read, Write};
@@ -348,7 +350,24 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = match Cli::try_parse_from(args) {
+    let matches = match Cli::command().try_get_matches_from(args) {
+        Ok(matches) => matches,
+        Err(err) => {
+            let stream: &mut dyn Write = if err.use_stderr() { stderr } else { stdout };
+            let _ = write!(stream, "{err}");
+            let _ = stream.flush();
+            return CliOutcome::Exit(err.exit_code());
+        }
+    };
+    #[cfg(feature = "serde")]
+    let (mode_explicit, cutoff_explicit) = match matches.subcommand_matches("run") {
+        Some(sub) => (
+            sub.value_source("mode") == Some(ValueSource::CommandLine),
+            sub.value_source("cutoff_weight") == Some(ValueSource::CommandLine),
+        ),
+        None => (false, false),
+    };
+    let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => {
             let stream: &mut dyn Write = if err.use_stderr() { stderr } else { stdout };
@@ -358,6 +377,17 @@ where
         }
     };
 
+    #[cfg(feature = "serde")]
+    let result = run(
+        cli,
+        mode_explicit,
+        cutoff_explicit,
+        stdin,
+        stdout,
+        stderr,
+        check_interrupt,
+    );
+    #[cfg(not(feature = "serde"))]
     let result = run(cli, stdin, stdout, stderr, check_interrupt);
     let _ = stdout.flush();
     let outcome = match result {
@@ -380,6 +410,8 @@ where
 
 fn run(
     cli: Cli,
+    #[cfg(feature = "serde")] mode_explicit: bool,
+    #[cfg(feature = "serde")] cutoff_explicit: bool,
     stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -502,8 +534,51 @@ fn run(
 
             #[cfg(feature = "serde")]
             let (nstat, preloaded_model) = if let Some(ref state_path) = load_state {
+                if host_limit.is_some() || session_limit.is_some() {
+                    return Err(KitsuneError::InvalidParameter(
+                        "--host-limit and --session-limit cannot be combined with --load-state; use --max-entries instead"
+                            .into(),
+                    )
+                    .into());
+                }
                 let json = std::fs::read_to_string(state_path)?;
-                let snap = KitsuneSnapshot::from_json(&json)?;
+                let mut snap = KitsuneSnapshot::from_json(&json)?;
+                if mode_explicit && feature_mode != snap.net_stat.mode() {
+                    return Err(KitsuneError::InvalidParameter(format!(
+                        "--mode {} conflicts with loaded state mode {}",
+                        feature_mode.as_str(),
+                        snap.net_stat.mode().as_str()
+                    ))
+                    .into());
+                }
+                if let Some(ref req_lambdas) = config.lambdas {
+                    let saved = snap.net_stat.lambdas();
+                    let matches_saved = req_lambdas.len() == saved.len()
+                        && req_lambdas
+                            .iter()
+                            .zip(saved)
+                            .all(|(a, b)| a.to_bits() == b.to_bits());
+                    if !matches_saved {
+                        return Err(KitsuneError::InvalidParameter(format!(
+                            "--lambdas {req_lambdas:?} conflicts with loaded state lambdas {saved:?}"
+                        ))
+                        .into());
+                    }
+                }
+                if let Some(budget) = max_entries {
+                    snap.net_stat.set_max_entries(Some(budget))?;
+                }
+                if cleanup_interval.is_some() || cutoff_explicit || evict_on_full {
+                    let eff_cleanup = cleanup_interval.or_else(|| snap.net_stat.cleanup_interval());
+                    let eff_cutoff = if cutoff_explicit {
+                        cutoff_weight
+                    } else {
+                        snap.net_stat.cutoff_weight()
+                    };
+                    let eff_evict = evict_on_full || snap.net_stat.evict_on_full();
+                    snap.net_stat
+                        .set_eviction(eff_cleanup, eff_cutoff, eff_evict)?;
+                }
                 (snap.net_stat, Some(snap.kitnet))
             } else {
                 let model = match load_model {
