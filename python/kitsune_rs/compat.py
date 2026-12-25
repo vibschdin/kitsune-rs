@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from ._kitsune_rs import CorClust as _CorClust
-from ._kitsune_rs import DenoisingAutoencoder as _DenoisingAutoencoder
-from ._kitsune_rs import FeatureExtractor as _FeatureExtractor
-from ._kitsune_rs import IncStatDB as _IncStatDB
-from ._kitsune_rs import (
-    KitNET,
-    Kitsune,
-)
-from ._kitsune_rs import NetStat as _NetStat
+from ._kitsune_rs import CorClust as corClust
+from ._kitsune_rs import DenoisingAutoencoder as dA
+from ._kitsune_rs import FeatureExtractor as FE
+from ._kitsune_rs import IncStatDB as incStatDB
+from ._kitsune_rs import KitNET, Kitsune
+from ._kitsune_rs import NetStat as netStat
 
 
 class dA_params:
@@ -52,12 +49,6 @@ class dA_params:
     def hiddenRatio(self, value: float | None) -> None:
         self.hidden_ratio = value
 
-
-FE = _FeatureExtractor
-netStat = _NetStat
-incStatDB = _IncStatDB
-corClust = _CorClust
-dA = _DenoisingAutoencoder
 
 __all__ = [
     "FE",

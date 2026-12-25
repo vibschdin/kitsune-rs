@@ -104,7 +104,7 @@ impl<R: Read> PcapNgReader<R> {
     }
 
     /// Creates a `PcapNgReader` when the initial 4-byte SHB type `0x0A0D0D0A` has already been read.
-    pub(crate) fn with_magic(mut reader: R, magic_bytes: [u8; 4]) -> Result<Self> {
+    pub(super) fn with_magic(mut reader: R, magic_bytes: [u8; 4]) -> Result<Self> {
         if magic_bytes != [0x0a, 0x0d, 0x0d, 0x0a] {
             return Err(KitsuneError::Parse(format!(
                 "Invalid PCAPNG Section Header Block magic: {:02x?}",

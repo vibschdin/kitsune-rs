@@ -73,10 +73,10 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "RUF"]
-ignore = ["RUF001"]
 
 [tool.ruff.lint.per-file-ignores]
-"python/kitsune_rs/compat.py" = ["N801", "N802", "N803", "N816"]
+"examples/quickstart.ipynb" = ["RUF001"]
+"python/kitsune_rs/compat.py" = ["N801", "N802", "N803", "N813", "N817"]
 "python/kitsune_rs/_kitsune_rs.pyi" = ["N802", "N803"]
 
 [[tool.ty.overrides]]

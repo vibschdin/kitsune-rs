@@ -1,7 +1,7 @@
 //! Pure-Rust, zero-C-dependency streaming packet parsers (`.pcap`, `.pcapng`, and `.tsv`)
 //! and AfterImage [`FeatureExtractor`] (`FE` in `FeatureExtractor.py`).
 
-pub(crate) mod ethernet;
+mod ethernet;
 pub mod pcap;
 pub mod pcapng;
 pub mod tsv;
@@ -94,7 +94,7 @@ impl Default for PacketRecord {
 
 impl PacketRecord {
     #[inline]
-    pub(crate) fn reset(&mut self, frame_len: u32, timestamp: f64) {
+    fn reset(&mut self, frame_len: u32, timestamp: f64) {
         self.src_mac.clear();
         self.dst_mac.clear();
         self.src_ip.clear();
@@ -126,16 +126,6 @@ impl<R> PrefixedBufReader<R> {
             prefix,
             prefix_pos: 0,
             prefix_len: bytes.len(),
-            inner,
-        }
-    }
-
-    #[inline]
-    fn empty(inner: R) -> Self {
-        Self {
-            prefix: [0u8; 16],
-            prefix_pos: 0,
-            prefix_len: 0,
             inner,
         }
     }
@@ -269,7 +259,9 @@ impl<R: BufRead> PacketSource<R> {
         let inner = match format {
             CaptureFormat::Pcap => SourceKind::Pcap(PcapReader::new(reader)?),
             CaptureFormat::PcapNg => SourceKind::PcapNg(PcapNgReader::new(reader)?),
-            CaptureFormat::Tsv => SourceKind::Tsv(TsvReader::new(PrefixedBufReader::empty(reader))),
+            CaptureFormat::Tsv => {
+                SourceKind::Tsv(TsvReader::new(PrefixedBufReader::new(reader, &[])))
+            }
         };
         Ok(Self { format, inner })
     }
@@ -280,7 +272,7 @@ impl<R: BufRead> PacketSource<R> {
         Self::from_buf_read_auto(reader, None)
     }
 
-    pub(crate) fn from_buf_read_with_format(
+    fn from_buf_read_with_format(
         reader: R,
         format: Option<CaptureFormat>,
         path: Option<&Path>,
@@ -399,8 +391,7 @@ pub struct FeatureExtractor<R: BufRead = BufReader<File>> {
 impl FeatureExtractor<BufReader<File>> {
     /// Opens a `.pcap`, `.pcapng`, or `.tsv` file with an optional packet `limit`.
     pub fn open<P: AsRef<Path>>(path: P, limit: Option<usize>) -> Result<Self> {
-        let source = PacketSource::open(path)?;
-        Ok(Self::from_source(source, limit, NetStat::default()))
+        Self::open_with_net_stat(path, limit, NetStat::default())
     }
 
     /// Opens a capture file with a custom [`NetStat`] configuration (custom `lambdas` and table limits).

@@ -426,7 +426,7 @@ impl IncStatDB {
         Ok(Self::new_unchecked(limit, default_lambda))
     }
 
-    pub(crate) fn new_unchecked(limit: usize, default_lambda: Option<f64>) -> Self {
+    fn new_unchecked(limit: usize, default_lambda: Option<f64>) -> Self {
         Self {
             limit,
             default_lambda,
@@ -1129,7 +1129,7 @@ impl IncStatDB {
     /// writing `3 * lambdas.len()` values into `out`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn update_get_1d_stats_multi(
+    fn update_get_1d_stats_multi(
         &mut self,
         id: &str,
         t: f64,
@@ -1169,7 +1169,7 @@ impl IncStatDB {
     /// on warm channels (vs. 15–20 lookups in per-λ mode), writing `7 * lambdas.len()` values into `out`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn update_get_1d2d_stats_multi(
+    fn update_get_1d2d_stats_multi(
         &mut self,
         id1: &str,
         id2: &str,

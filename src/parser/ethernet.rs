@@ -12,7 +12,7 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 /// BSD loopback encapsulation (`DLT_NULL`, link-layer header type `0`).
 const LINKTYPE_NULL: u32 = 0;
 /// IEEE 802.3 Ethernet (`DLT_EN10MB`, link-layer header type `1`).
-pub(crate) const LINKTYPE_ETHERNET: u32 = 1;
+pub(super) const LINKTYPE_ETHERNET: u32 = 1;
 /// Raw IPv4/IPv6 packets (`DLT_RAW` on OpenBSD, link-layer header type `12`).
 const LINKTYPE_RAW_ALT1: u32 = 12;
 /// Raw IPv4/IPv6 packets (`DLT_RAW` on BSD/macOS, link-layer header type `14`).
@@ -108,7 +108,7 @@ fn write_ports(buf: &[u8], off: usize, rec: &mut PacketRecord) {
 
 /// Decodes a raw captured frame under `linktype` into `rec` with zero per-packet heap allocations,
 /// replicating the exact protocol extraction rules of `FeatureExtractor.py` (`tshark` / `scapy`).
-pub(crate) fn decode_frame_into(
+pub(super) fn decode_frame_into(
     buf: &[u8],
     linktype: u32,
     orig_len: u32,

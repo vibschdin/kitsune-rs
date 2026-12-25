@@ -319,7 +319,7 @@ impl DenoisingAutoencoder {
         Ok(self.train_unchecked(x))
     }
 
-    pub(crate) fn train_unchecked(&mut self, x: &[f64]) -> f64 {
+    pub(super) fn train_unchecked(&mut self, x: &[f64]) -> f64 {
         let n_vis = self.params.n_visible;
         let n_hid = self.params.n_hidden;
         self.ensure_scratch();
@@ -442,7 +442,7 @@ impl DenoisingAutoencoder {
         Ok(self.execute_unchecked(x))
     }
 
-    pub(crate) fn execute_unchecked(&self, x: &[f64]) -> f64 {
+    pub(super) fn execute_unchecked(&self, x: &[f64]) -> f64 {
         let n_vis = self.params.n_visible;
         let n_hid = self.params.n_hidden;
         if self.n_trained == 0 || self.n_trained < self.params.grace_period {

@@ -345,31 +345,22 @@ where
 
     let result = run(cli, stdin, stdout, stderr, check_interrupt);
     let _ = stdout.flush();
-    match result {
-        Ok(()) => {
-            let _ = stderr.flush();
-            CliOutcome::Exit(0)
-        }
-        Err(CliRunError::Interrupted) => {
-            let _ = stderr.flush();
-            CliOutcome::Interrupted
-        }
-        Err(CliRunError::Kitsune(_)) if check_interrupt() => {
-            let _ = stderr.flush();
-            CliOutcome::Interrupted
-        }
+    let outcome = match result {
+        Ok(()) => CliOutcome::Exit(0),
+        Err(CliRunError::Interrupted) => CliOutcome::Interrupted,
+        Err(CliRunError::Kitsune(_)) if check_interrupt() => CliOutcome::Interrupted,
         Err(CliRunError::Kitsune(KitsuneError::Io(ref err)))
             if err.kind() == io::ErrorKind::BrokenPipe =>
         {
-            let _ = stderr.flush();
             CliOutcome::Exit(0)
         }
         Err(CliRunError::Kitsune(err)) => {
             let _ = writeln!(stderr, "error: {err}");
-            let _ = stderr.flush();
             CliOutcome::Exit(1)
         }
-    }
+    };
+    let _ = stderr.flush();
+    outcome
 }
 
 fn run(

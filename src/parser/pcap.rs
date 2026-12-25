@@ -19,7 +19,7 @@ pub struct PcapReader<R: Read> {
 
 impl<R: Read> PcapReader<R> {
     /// Creates a `PcapReader` when the first 4 magic bytes have already been read.
-    pub(crate) fn with_magic(mut reader: R, magic_bytes: [u8; 4]) -> Result<Self> {
+    pub(super) fn with_magic(mut reader: R, magic_bytes: [u8; 4]) -> Result<Self> {
         let (is_le, ts_scale) = match magic_bytes {
             [0xd4, 0xc3, 0xb2, 0xa1] => (true, 1e-6),
             [0xa1, 0xb2, 0xc3, 0xd4] => (false, 1e-6),
@@ -92,7 +92,7 @@ impl<R: Read> PcapReader<R> {
 }
 
 #[inline]
-pub(crate) fn read_u32(b: &[u8], is_le: bool) -> u32 {
+pub(super) fn read_u32(b: &[u8], is_le: bool) -> u32 {
     let arr = [b[0], b[1], b[2], b[3]];
     if is_le {
         u32::from_le_bytes(arr)
@@ -102,7 +102,7 @@ pub(crate) fn read_u32(b: &[u8], is_le: bool) -> u32 {
 }
 
 #[inline]
-pub(crate) fn read_u16(b: &[u8], is_le: bool) -> u16 {
+pub(super) fn read_u16(b: &[u8], is_le: bool) -> u16 {
     let arr = [b[0], b[1]];
     if is_le {
         u16::from_le_bytes(arr)
@@ -112,7 +112,7 @@ pub(crate) fn read_u16(b: &[u8], is_le: bool) -> u16 {
 }
 
 /// Reads `buf.len()` bytes, returning `Ok(false)` if clean EOF occurs at byte 0.
-pub(crate) fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+pub(super) fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
     let mut read = 0;
     while read < buf.len() {
         match reader.read(&mut buf[read..]) {

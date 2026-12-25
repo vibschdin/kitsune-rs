@@ -96,7 +96,7 @@ impl CorClust {
         Ok(())
     }
 
-    pub(crate) fn update_unchecked(&mut self, x: &[f64]) {
+    pub(super) fn update_unchecked(&mut self, x: &[f64]) {
         if self.scratch_crt.len() != self.n {
             self.scratch_crt.resize(self.n, 0.0);
         }

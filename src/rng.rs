@@ -10,7 +10,7 @@
 /// implementation when seeded with `1234`.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Mt19937 {
+pub(crate) struct Mt19937 {
     #[cfg_attr(feature = "serde", serde(with = "array_serde"))]
     key: [u32; 624],
     pos: usize,
@@ -24,7 +24,7 @@ const LOWER_MASK: u32 = 0x7fff_ffff;
 
 impl Mt19937 {
     /// Creates a new `MT19937` generator initialized with `seed` (matches `np.random.RandomState(seed)`).
-    pub fn new(seed: u32) -> Self {
+    pub(crate) fn new(seed: u32) -> Self {
         let mut key = [0u32; N];
         key[0] = seed;
         for pos in 1..N {
@@ -53,7 +53,7 @@ impl Mt19937 {
 
     /// Generates the next 32-bit unsigned integer (`rk_random`).
     #[inline]
-    pub fn next_u32(&mut self) -> u32 {
+    fn next_u32(&mut self) -> u32 {
         if self.pos >= N {
             self.twist();
         }
@@ -68,7 +68,7 @@ impl Mt19937 {
 
     /// Generates a 53-bit precision float in `[0.0, 1.0)` matching NumPy's `rk_double`.
     #[inline]
-    pub fn next_f64(&mut self) -> f64 {
+    fn next_f64(&mut self) -> f64 {
         let a = (self.next_u32() >> 5) as f64;
         let b = (self.next_u32() >> 6) as f64;
         (a * 67_108_864.0 + b) / 9_007_199_254_740_992.0
@@ -76,13 +76,13 @@ impl Mt19937 {
 
     /// Samples uniformly from `[low, high)` matching `RandomState.uniform(low, high)`.
     #[inline]
-    pub fn uniform(&mut self, low: f64, high: f64) -> f64 {
+    pub(crate) fn uniform(&mut self, low: f64, high: f64) -> f64 {
         low + (high - low) * self.next_f64()
     }
 
     /// Samples a Bernoulli(p) trial (`0.0` or `1.0`) matching `RandomState.binomial(n=1, p=p)`.
     #[inline]
-    pub fn bernoulli(&mut self, p: f64) -> f64 {
+    pub(crate) fn bernoulli(&mut self, p: f64) -> f64 {
         let p = p.clamp(0.0, 1.0);
         let u = self.next_f64();
         if p <= 0.5 {
