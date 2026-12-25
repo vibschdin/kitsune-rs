@@ -146,24 +146,31 @@ fn parse_lambdas(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<f64>>> {
     }
 }
 
-fn with_f64_slice<T>(obj: &Bound<'_, PyAny>, f: impl FnOnce(&[f64]) -> Result<T>) -> PyResult<T> {
+fn with_f64_slice_py<T>(
+    obj: &Bound<'_, PyAny>,
+    f: impl FnOnce(&[f64]) -> PyResult<T>,
+) -> PyResult<T> {
     if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
         if let Ok(slice) = arr.as_slice() {
-            return f(slice).map_err(to_py_err);
+            return f(slice);
         }
         let owned: Vec<f64> = arr.as_array().iter().copied().collect();
-        return f(&owned).map_err(to_py_err);
+        return f(&owned);
     }
     let owned: Vec<f64> = obj.extract()?;
-    f(&owned).map_err(to_py_err)
+    f(&owned)
 }
 
-fn run_kitnet_batch<'py, F>(
+fn with_f64_slice<T>(obj: &Bound<'_, PyAny>, f: impl FnOnce(&[f64]) -> Result<T>) -> PyResult<T> {
+    with_f64_slice_py(obj, |slice| f(slice).map_err(to_py_err))
+}
+
+fn run_kitnet_batch_vec<'py, F>(
     py: Python<'py>,
     detector: &mut KitNET,
     x_batch: PyReadonlyArray2<'py, f64>,
     mut step: F,
-) -> PyResult<Bound<'py, PyArray1<f64>>>
+) -> PyResult<Vec<f64>>
 where
     F: FnMut(&mut KitNET, &[f64]) -> Result<f64> + Send,
 {
@@ -186,20 +193,15 @@ where
             owned.as_slice()
         }
     };
-    let scores = py
-        .detach(|| {
-            let mut out = Vec::with_capacity(rows);
-            for r in 0..rows {
-                check_batch_signals(r)?;
-                out.push(
-                    step(detector, &flat[r * cols..(r + 1) * cols]).map_err(BatchError::Kitsune)?,
-                );
-            }
-            Ok::<Vec<f64>, BatchError>(out)
-        })
-        .map_err(BatchError::into_py_err)?;
-
-    Ok(PyArray1::from_vec(py, scores))
+    py.detach(|| {
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            check_batch_signals(r)?;
+            out.push(step(detector, &flat[r * cols..(r + 1) * cols]).map_err(BatchError::Kitsune)?);
+        }
+        Ok::<Vec<f64>, BatchError>(out)
+    })
+    .map_err(BatchError::into_py_err)
 }
 
 /// Online 3-layer tied-weight Denoising Autoencoder (`dA`).
@@ -463,11 +465,54 @@ impl PyLogNormalCalibrator {
     }
 }
 
+enum PyKitNetInner {
+    Owned(Box<KitNET>),
+    Attached(Py<PyKitsune>),
+    Detached,
+}
+
 /// Online unsupervised autoencoder-ensemble anomaly detector (`KitNET`).
 #[pyclass(name = "KitNET", module = "kitsune_rs", subclass)]
-#[derive(Clone)]
 struct PyKitNET {
-    inner: KitNET,
+    inner: PyKitNetInner,
+}
+
+impl PyKitNET {
+    fn owned(inner: KitNET) -> Self {
+        Self {
+            inner: PyKitNetInner::Owned(Box::new(inner)),
+        }
+    }
+
+    fn with_kitnet<T>(&self, py: Python<'_>, f: impl FnOnce(&KitNET) -> T) -> PyResult<T> {
+        match &self.inner {
+            PyKitNetInner::Owned(kn) => Ok(f(kn)),
+            PyKitNetInner::Attached(parent) => {
+                let guard = parent.try_borrow(py)?;
+                Ok(f(guard.inner.anom_detector()))
+            }
+            PyKitNetInner::Detached => {
+                Err(PyRuntimeError::new_err("KitNET view has been detached"))
+            }
+        }
+    }
+
+    fn with_kitnet_mut<T>(
+        &mut self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut KitNET) -> T,
+    ) -> PyResult<T> {
+        match &mut self.inner {
+            PyKitNetInner::Owned(kn) => Ok(f(kn)),
+            PyKitNetInner::Attached(parent) => {
+                let mut guard = parent.try_borrow_mut(py)?;
+                Ok(f(guard.inner.anom_detector_mut()))
+            }
+            PyKitNetInner::Detached => {
+                Err(PyRuntimeError::new_err("KitNET view has been detached"))
+            }
+        }
+    }
 }
 
 #[pymethods]
@@ -521,176 +566,195 @@ impl PyKitNET {
             seed,
         })
         .map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::owned(inner))
     }
 
     #[getter]
-    fn n(&self) -> usize {
-        self.inner.num_features()
+    fn n(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::num_features)
     }
 
     #[getter]
-    fn m(&self) -> usize {
-        self.inner.max_autoencoder_size()
+    fn m(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::max_autoencoder_size)
     }
 
     #[getter]
-    fn fm_grace_period(&self) -> usize {
-        self.inner.fm_grace_period()
+    fn fm_grace_period(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::fm_grace_period)
     }
 
     #[getter]
     #[pyo3(name = "FM_grace_period")]
-    fn fm_grace_period_compat(&self) -> usize {
-        self.inner.fm_grace_period()
+    fn fm_grace_period_compat(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::fm_grace_period)
     }
 
     #[getter]
-    fn ad_grace_period(&self) -> usize {
-        self.inner.ad_grace_period()
+    fn ad_grace_period(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::ad_grace_period)
     }
 
     #[getter]
     #[pyo3(name = "AD_grace_period")]
-    fn ad_grace_period_compat(&self) -> usize {
-        self.inner.ad_grace_period()
+    fn ad_grace_period_compat(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::ad_grace_period)
     }
 
     #[getter]
-    fn cal_grace_period(&self) -> usize {
-        self.inner.cal_grace_period()
+    fn cal_grace_period(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::cal_grace_period)
     }
 
     #[getter]
-    fn train_threshold(&self) -> Option<f64> {
-        self.inner.train_threshold()
+    fn train_threshold(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        self.with_kitnet(py, KitNET::train_threshold)
     }
 
     #[getter]
-    fn extend_grace_on_skip(&self) -> bool {
-        self.inner.extend_grace_on_skip()
+    fn extend_grace_on_skip(&self, py: Python<'_>) -> PyResult<bool> {
+        self.with_kitnet(py, KitNET::extend_grace_on_skip)
     }
 
     #[getter]
-    fn n_effective_ad_trained(&self) -> usize {
-        self.inner.n_effective_ad_trained()
+    fn n_effective_ad_trained(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::n_effective_ad_trained)
     }
 
     #[getter]
-    fn n_trained(&self) -> usize {
-        self.inner.n_trained()
+    fn n_trained(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::n_trained)
     }
 
     #[getter]
-    fn n_calibrated(&self) -> usize {
-        self.inner.n_calibrated()
+    fn n_calibrated(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::n_calibrated)
     }
 
     #[getter]
-    fn n_skipped_contaminated(&self) -> usize {
-        self.inner.n_skipped_contaminated()
+    fn n_skipped_contaminated(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::n_skipped_contaminated)
     }
 
     #[getter]
-    fn remaining_grace_packets(&self) -> usize {
-        self.inner.remaining_grace_packets()
+    fn remaining_grace_packets(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::remaining_grace_packets)
     }
 
     #[getter]
-    fn n_executed(&self) -> usize {
-        self.inner.n_executed()
+    fn n_executed(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::n_executed)
     }
 
     #[getter]
-    fn num_autoencoders(&self) -> usize {
-        self.inner.num_autoencoders()
+    fn num_autoencoders(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_kitnet(py, KitNET::num_autoencoders)
     }
 
     #[getter]
-    fn v(&self) -> Option<Vec<Vec<usize>>> {
-        self.inner.feature_map().map(|s| s.to_vec())
+    fn v(&self, py: Python<'_>) -> PyResult<Option<Vec<Vec<usize>>>> {
+        self.with_kitnet(py, |kn| kn.feature_map().map(|s| s.to_vec()))
     }
 
     #[getter]
-    fn feature_map(&self) -> Option<Vec<Vec<usize>>> {
-        self.v()
+    fn feature_map(&self, py: Python<'_>) -> PyResult<Option<Vec<Vec<usize>>>> {
+        self.v(py)
     }
 
     #[getter]
-    fn phase(&self) -> &'static str {
-        self.inner.phase().as_str()
+    fn phase(&self, py: Python<'_>) -> PyResult<&'static str> {
+        self.with_kitnet(py, |kn| kn.phase().as_str())
     }
 
     #[getter]
-    fn max_train_rmse(&self) -> f64 {
-        self.inner.max_train_rmse()
+    fn max_train_rmse(&self, py: Python<'_>) -> PyResult<f64> {
+        self.with_kitnet(py, KitNET::max_train_rmse)
     }
 
     #[getter]
-    fn log_normal_mean(&self) -> Option<f64> {
-        self.inner.log_normal_calibrator().mean()
+    fn log_normal_mean(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        self.with_kitnet(py, |kn| kn.log_normal_calibrator().mean())
     }
 
     #[getter]
-    fn log_normal_std(&self) -> Option<f64> {
-        self.inner.log_normal_calibrator().std()
+    fn log_normal_std(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        self.with_kitnet(py, |kn| kn.log_normal_calibrator().std())
     }
 
     /// Returns the paper anomaly cutoff threshold `phi * beta`.
     #[pyo3(signature = (beta = 1.0))]
-    fn threshold_phi(&self, beta: f64) -> f64 {
-        self.inner.threshold_phi(beta)
+    fn threshold_phi(&self, py: Python<'_>, beta: f64) -> PyResult<f64> {
+        self.with_kitnet(py, |kn| kn.threshold_phi(beta))
     }
 
     /// Returns `True` when `rmse >= phi * beta` and a positive training/calibration `phi` was observed.
     #[pyo3(signature = (rmse, beta = 1.0))]
-    fn is_anomaly_phi(&self, rmse: f64, beta: f64) -> bool {
-        self.inner.is_anomaly_phi(rmse, beta)
+    fn is_anomaly_phi(&self, py: Python<'_>, rmse: f64, beta: f64) -> PyResult<bool> {
+        self.with_kitnet(py, |kn| kn.is_anomaly_phi(rmse, beta))
     }
 
     /// Returns the upper-tail log-normal anomaly p-value `P(S >= rmse)`, or `None` if uncalibrated.
-    fn anomaly_p_value(&self, rmse: f64) -> Option<f64> {
-        self.inner.anomaly_p_value(rmse)
+    fn anomaly_p_value(&self, py: Python<'_>, rmse: f64) -> PyResult<Option<f64>> {
+        self.with_kitnet(py, |kn| kn.anomaly_p_value(rmse))
     }
 
     /// Returns the log survival probability `ln(P(S >= rmse))`, or `None` if uncalibrated.
-    fn anomaly_log_prob(&self, rmse: f64) -> Option<f64> {
-        self.inner.anomaly_log_prob(rmse)
+    fn anomaly_log_prob(&self, py: Python<'_>, rmse: f64) -> PyResult<Option<f64>> {
+        self.with_kitnet(py, |kn| kn.anomaly_log_prob(rmse))
     }
 
     /// Returns the RMSE cutoff corresponding to false-alarm significance level `alpha` in `(0, 1)`.
-    fn threshold_for_alpha(&self, alpha: f64) -> Option<f64> {
-        self.inner.threshold_for_alpha(alpha)
+    fn threshold_for_alpha(&self, py: Python<'_>, alpha: f64) -> PyResult<Option<f64>> {
+        self.with_kitnet(py, |kn| kn.threshold_for_alpha(alpha))
     }
 
     /// Incorporates an additional benign RMSE sample into the log-normal calibrator.
-    fn calibrate_benign(&mut self, rmse: f64) {
-        self.inner.log_normal_calibrator_mut().update(rmse);
+    fn calibrate_benign(&mut self, py: Python<'_>, rmse: f64) -> PyResult<()> {
+        self.with_kitnet_mut(py, |kn| kn.log_normal_calibrator_mut().update(rmse))
     }
 
     /// Processes a single 1D feature vector `x` (trains during grace periods, scores afterwards).
-    fn process(&mut self, x: &Bound<'_, PyAny>) -> PyResult<f64> {
-        with_f64_slice(x, |s| self.inner.process(s))
+    fn process(&mut self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<f64> {
+        with_f64_slice_py(x, |s| {
+            self.with_kitnet_mut(py, |kn| kn.process(s))?
+                .map_err(to_py_err)
+        })
     }
 
     /// Forces a single training step on `x`.
-    fn train(&mut self, x: &Bound<'_, PyAny>) -> PyResult<f64> {
-        with_f64_slice(x, |s| self.inner.train(s))
+    fn train(&mut self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<f64> {
+        with_f64_slice_py(x, |s| {
+            self.with_kitnet_mut(py, |kn| kn.train(s))?
+                .map_err(to_py_err)
+        })
     }
 
     /// Contamination-guarded training step: returns `(score, did_train)`.
-    fn train_guarded(&mut self, x: &Bound<'_, PyAny>, max_rmse: f64) -> PyResult<(f64, bool)> {
-        with_f64_slice(x, |s| self.inner.train_guarded(s, max_rmse))
+    fn train_guarded(
+        &mut self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        max_rmse: f64,
+    ) -> PyResult<(f64, bool)> {
+        with_f64_slice_py(x, |s| {
+            self.with_kitnet_mut(py, |kn| kn.train_guarded(s, max_rmse))?
+                .map_err(to_py_err)
+        })
     }
 
     /// Forces anomaly-score execution on `x` (increments `n_executed`).
-    fn execute(&mut self, x: &Bound<'_, PyAny>) -> PyResult<f64> {
-        with_f64_slice(x, |s| self.inner.execute(s))
+    fn execute(&mut self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<f64> {
+        with_f64_slice_py(x, |s| {
+            self.with_kitnet_mut(py, |kn| kn.execute(s))?
+                .map_err(to_py_err)
+        })
     }
 
     /// Evaluates the anomaly score (RMSE) of `x` immutably without mutating counters.
-    fn score(&self, x: &Bound<'_, PyAny>) -> PyResult<f64> {
-        with_f64_slice(x, |s| self.inner.score(s))
+    fn score(&self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<f64> {
+        with_f64_slice_py(x, |s| {
+            self.with_kitnet(py, |kn| kn.score(s))?.map_err(to_py_err)
+        })
     }
 
     /// Processes a 2D `(N, n_features)` NumPy `float64` matrix in Rust with GIL detached.
@@ -699,7 +763,10 @@ impl PyKitNET {
         py: Python<'py>,
         x_batch: PyReadonlyArray2<'py, f64>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        run_kitnet_batch(py, &mut self.inner, x_batch, KitNET::process)
+        let scores = self.with_kitnet_mut(py, |detector| {
+            run_kitnet_batch_vec(py, detector, x_batch, KitNET::process)
+        })??;
+        Ok(PyArray1::from_vec(py, scores))
     }
 
     /// Executes anomaly scoring on a 2D `(N, n_features)` NumPy `float64` matrix with GIL detached.
@@ -708,13 +775,16 @@ impl PyKitNET {
         py: Python<'py>,
         x_batch: PyReadonlyArray2<'py, f64>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        run_kitnet_batch(py, &mut self.inner, x_batch, KitNET::execute)
+        let scores = self.with_kitnet_mut(py, |detector| {
+            run_kitnet_batch_vec(py, detector, x_batch, KitNET::execute)
+        })??;
+        Ok(PyArray1::from_vec(py, scores))
     }
 
     /// Serializes the trained `KitNET` state to a JSON string.
     #[cfg(feature = "serde")]
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py_err)
+    fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+        self.with_kitnet(py, KitNET::to_json)?.map_err(to_py_err)
     }
 
     /// Restores a `KitNET` detector from a JSON string.
@@ -722,13 +792,13 @@ impl PyKitNET {
     #[staticmethod]
     fn from_json(json: &str) -> PyResult<Self> {
         let inner = KitNET::from_json(json).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::owned(inner))
     }
 
     /// Saves the `KitNET` state to a JSON file on disk.
     #[cfg(feature = "serde")]
-    fn save(&self, path: std::path::PathBuf) -> PyResult<()> {
-        let json = self.inner.to_json().map_err(to_py_err)?;
+    fn save(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+        let json = self.to_json(py)?;
         write_text_file(&path, &json)
     }
 
@@ -738,6 +808,22 @@ impl PyKitNET {
     fn load(path: std::path::PathBuf) -> PyResult<Self> {
         let json = read_text_file(&path)?;
         Self::from_json(&json)
+    }
+
+    fn __traverse__(
+        &self,
+        visit: pyo3::PyVisit<'_>,
+    ) -> std::result::Result<(), pyo3::PyTraverseError> {
+        if let PyKitNetInner::Attached(parent) = &self.inner {
+            visit.call(parent)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        if matches!(self.inner, PyKitNetInner::Attached(_)) {
+            self.inner = PyKitNetInner::Detached;
+        }
     }
 }
 
@@ -893,11 +979,63 @@ impl PyIncStatDB {
     }
 }
 
+enum PyNetStatInner {
+    Owned(Box<NetStat>),
+    AttachedFe(Py<PyFeatureExtractor>),
+    AttachedKitsune(Py<PyKitsune>),
+    Detached,
+}
+
 /// Network channel damped incremental statistics engine (`netStat`).
 #[pyclass(name = "NetStat", module = "kitsune_rs", subclass)]
-#[derive(Clone)]
 struct PyNetStat {
-    inner: NetStat,
+    inner: PyNetStatInner,
+}
+
+impl PyNetStat {
+    fn owned(inner: NetStat) -> Self {
+        Self {
+            inner: PyNetStatInner::Owned(Box::new(inner)),
+        }
+    }
+
+    fn with_net_stat<T>(&self, py: Python<'_>, f: impl FnOnce(&NetStat) -> T) -> PyResult<T> {
+        match &self.inner {
+            PyNetStatInner::Owned(ns) => Ok(f(ns)),
+            PyNetStatInner::AttachedFe(fe) => {
+                let guard = fe.try_borrow(py)?;
+                guard.with_fe(py, |fe| f(fe.net_stat()))
+            }
+            PyNetStatInner::AttachedKitsune(parent) => {
+                let guard = parent.try_borrow(py)?;
+                Ok(f(guard.inner.feature_extractor().net_stat()))
+            }
+            PyNetStatInner::Detached => {
+                Err(PyRuntimeError::new_err("NetStat view has been detached"))
+            }
+        }
+    }
+
+    fn with_net_stat_mut<T>(
+        &mut self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut NetStat) -> T,
+    ) -> PyResult<T> {
+        match &mut self.inner {
+            PyNetStatInner::Owned(ns) => Ok(f(ns)),
+            PyNetStatInner::AttachedFe(fe) => {
+                let mut guard = fe.try_borrow_mut(py)?;
+                guard.with_fe_mut(py, |fe| f(fe.net_stat_mut()))
+            }
+            PyNetStatInner::AttachedKitsune(parent) => {
+                let mut guard = parent.try_borrow_mut(py)?;
+                Ok(f(guard.inner.feature_extractor_mut().net_stat_mut()))
+            }
+            PyNetStatInner::Detached => {
+                Err(PyRuntimeError::new_err("NetStat view has been detached"))
+            }
+        }
+    }
 }
 
 #[pymethods]
@@ -947,61 +1085,69 @@ impl PyNetStat {
             ..Default::default()
         };
         let inner = cfg.build_net_stat().map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::owned(inner))
     }
 
     #[getter]
-    fn num_features(&self) -> usize {
-        self.inner.num_features()
+    fn num_features(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_net_stat(py, NetStat::num_features)
     }
 
     #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode().as_str()
+    fn mode(&self, py: Python<'_>) -> PyResult<&'static str> {
+        self.with_net_stat(py, |ns| ns.mode().as_str())
     }
 
     #[getter]
-    fn total_entries(&self) -> usize {
-        self.inner.total_entries()
+    fn total_entries(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_net_stat(py, NetStat::total_entries)
     }
 
     #[getter]
-    fn channel_limit(&self) -> usize {
-        self.inner.channel_limit()
+    fn channel_limit(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_net_stat(py, NetStat::channel_limit)
     }
 
     #[getter]
-    fn max_entries(&self) -> Option<usize> {
-        self.inner.max_entries()
+    fn max_entries(&self, py: Python<'_>) -> PyResult<Option<usize>> {
+        self.with_net_stat(py, NetStat::max_entries)
     }
 
     /// Sets or clears a hard global entry budget (`>= 7`) partitioned across all sub-tables.
-    fn set_max_entries(&mut self, max_entries: Option<usize>) -> PyResult<()> {
-        self.inner.set_max_entries(max_entries).map_err(to_py_err)
+    fn set_max_entries(&mut self, py: Python<'_>, max_entries: Option<usize>) -> PyResult<()> {
+        self.with_net_stat_mut(py, |ns| ns.set_max_entries(max_entries))?
+            .map_err(to_py_err)
     }
 
     /// Configures periodic decayed-record cleanup and on-full eviction across all sub-tables.
     #[pyo3(signature = (cleanup_interval = None, cutoff_weight = 1e-3, evict_on_full = false))]
     fn set_eviction(
         &mut self,
+        py: Python<'_>,
         cleanup_interval: Option<usize>,
         cutoff_weight: f64,
         evict_on_full: bool,
     ) -> PyResult<()> {
-        self.inner
-            .set_eviction(cleanup_interval, cutoff_weight, evict_on_full)
-            .map_err(to_py_err)
+        self.with_net_stat_mut(py, |ns| {
+            ns.set_eviction(cleanup_interval, cutoff_weight, evict_on_full)
+        })?
+        .map_err(to_py_err)
     }
 
     /// Decays all tables to `cur_time` and removes entries with `weight <= cutoff_weight`.
-    fn clean_old_records(&mut self, cutoff_weight: f64, cur_time: f64) -> usize {
-        self.inner.clean_old_records(cutoff_weight, cur_time)
+    fn clean_old_records(
+        &mut self,
+        py: Python<'_>,
+        cutoff_weight: f64,
+        cur_time: f64,
+    ) -> PyResult<usize> {
+        self.with_net_stat_mut(py, |ns| ns.clean_old_records(cutoff_weight, cur_time))
     }
 
     /// Serializes this `NetStat` state to a JSON string.
     #[cfg(feature = "serde")]
-    fn to_json(&self) -> PyResult<String> {
-        self.inner.to_json().map_err(to_py_err)
+    fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+        self.with_net_stat(py, NetStat::to_json)?.map_err(to_py_err)
     }
 
     /// Restores a `NetStat` instance from a JSON string.
@@ -1009,13 +1155,13 @@ impl PyNetStat {
     #[staticmethod]
     fn from_json(json: &str) -> PyResult<Self> {
         let inner = NetStat::from_json(json).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self::owned(inner))
     }
 
     /// Saves this `NetStat` state to a JSON file on disk.
     #[cfg(feature = "serde")]
-    fn save(&self, path: std::path::PathBuf) -> PyResult<()> {
-        let json = self.inner.to_json().map_err(to_py_err)?;
+    fn save(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+        let json = self.to_json(py)?;
         write_text_file(&path, &json)
     }
 
@@ -1045,17 +1191,18 @@ impl PyNetStat {
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let _ = ip_type;
         let vec = self
-            .inner
-            .update_get_stats(
-                src_mac,
-                dst_mac,
-                src_ip,
-                src_protocol,
-                dst_ip,
-                dst_protocol,
-                datagram_size,
-                timestamp,
-            )
+            .with_net_stat_mut(py, |ns| {
+                ns.update_get_stats(
+                    src_mac,
+                    dst_mac,
+                    src_ip,
+                    src_protocol,
+                    dst_ip,
+                    dst_protocol,
+                    datagram_size,
+                    timestamp,
+                )
+            })?
             .map_err(to_py_err)?;
         Ok(PyArray1::from_vec(py, vec))
     }
@@ -1091,14 +1238,35 @@ impl PyNetStat {
     }
 
     /// Returns the ordered list of AfterImage feature column names.
-    fn get_net_stat_headers(&self) -> Vec<String> {
-        self.inner.get_net_stat_headers()
+    fn get_net_stat_headers(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.with_net_stat(py, NetStat::get_net_stat_headers)
     }
 
     /// Legacy `Kitsune-py` alias for `get_net_stat_headers()`.
     #[pyo3(name = "getNetStatHeaders")]
-    fn get_net_stat_headers_compat(&self) -> Vec<String> {
-        self.inner.get_net_stat_headers()
+    fn get_net_stat_headers_compat(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.with_net_stat(py, NetStat::get_net_stat_headers)
+    }
+
+    fn __traverse__(
+        &self,
+        visit: pyo3::PyVisit<'_>,
+    ) -> std::result::Result<(), pyo3::PyTraverseError> {
+        match &self.inner {
+            PyNetStatInner::AttachedFe(fe) => visit.call(fe)?,
+            PyNetStatInner::AttachedKitsune(parent) => visit.call(parent)?,
+            PyNetStatInner::Owned(_) | PyNetStatInner::Detached => {}
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        if matches!(
+            self.inner,
+            PyNetStatInner::AttachedFe(_) | PyNetStatInner::AttachedKitsune(_)
+        ) {
+            self.inner = PyNetStatInner::Detached;
+        }
     }
 }
 
@@ -1279,15 +1447,33 @@ impl PyFeatureExtractor {
     ///
     /// Mutations to the returned object do not affect this live `FeatureExtractor`.
     fn clone_net_stat(&self, py: Python<'_>) -> PyResult<PyNetStat> {
-        self.with_fe(py, |fe| PyNetStat {
-            inner: fe.net_stat().clone(),
-        })
+        self.with_fe(py, |fe| PyNetStat::owned(fe.net_stat().clone()))
     }
 
-    /// Legacy `FeatureExtractor.py` alias returning a cloned snapshot of the live `NetStat` engine.
+    /// Legacy `FeatureExtractor.py` alias returning a live `NetStat` view attached to this extractor.
+    ///
+    /// Reads and mutates the same underlying `NetStat` engine as this `FeatureExtractor`
+    /// (and its parent `Kitsune` pipeline when accessed via `Kitsune.FE`).
     #[getter]
-    fn nstat(&self, py: Python<'_>) -> PyResult<PyNetStat> {
-        self.clone_net_stat(py)
+    fn nstat(slf: Bound<'_, Self>) -> PyResult<PyNetStat> {
+        let py = slf.py();
+        let attached_kitsune = {
+            let guard = slf.try_borrow()?;
+            match &guard.inner {
+                PyFeatureExtractorInner::Owned(_) => None,
+                PyFeatureExtractorInner::Attached(parent) => Some(parent.clone_ref(py)),
+                PyFeatureExtractorInner::Detached => {
+                    return Err(PyRuntimeError::new_err(
+                        "FeatureExtractor view has been detached",
+                    ));
+                }
+            }
+        };
+        let inner = match attached_kitsune {
+            Some(parent) => PyNetStatInner::AttachedKitsune(parent),
+            None => PyNetStatInner::AttachedFe(slf.unbind()),
+        };
+        Ok(PyNetStat { inner })
     }
 
     /// Returns the next packet's feature vector (`100`-dim in `compat`, `115`-dim in
@@ -1405,6 +1591,7 @@ impl PyKitsune {
     ))]
     #[allow(clippy::too_many_arguments, non_snake_case)]
     fn new(
+        py: Python<'_>,
         file_path: std::path::PathBuf,
         limit: Option<&Bound<'_, PyAny>>,
         max_autoencoder_size: usize,
@@ -1454,8 +1641,8 @@ impl PyKitsune {
         let fe = open_feature_extractor(&file_path, format, &config)?;
         let inner = match model {
             Some(pretrained) => {
-                Kitsune::from_feature_extractor_with_model(fe, pretrained.inner.clone())
-                    .map_err(to_py_err)?
+                let cloned = pretrained.with_kitnet(py, Clone::clone)?;
+                Kitsune::from_feature_extractor_with_model(fe, cloned).map_err(to_py_err)?
             }
             None => Kitsune::from_feature_extractor(fe, config).map_err(to_py_err)?,
         };
@@ -1792,9 +1979,7 @@ impl PyKitsune {
     ///
     /// Mutations to the returned object do not affect this live `Kitsune` pipeline.
     fn clone_net_stat(&self) -> PyNetStat {
-        PyNetStat {
-            inner: self.inner.feature_extractor().net_stat().clone(),
-        }
+        PyNetStat::owned(self.inner.feature_extractor().net_stat().clone())
     }
 
     #[getter]
@@ -1833,9 +2018,7 @@ impl PyKitsune {
     ///
     /// Mutations to the returned object do not affect this live `Kitsune` pipeline.
     fn clone_anom_detector(&self) -> PyKitNET {
-        PyKitNET {
-            inner: self.inner.anom_detector().clone(),
-        }
+        PyKitNET::owned(self.inner.anom_detector().clone())
     }
 
     /// Legacy `Kitsune-py` alias returning a live `FeatureExtractor` view attached to this pipeline.
@@ -1849,11 +2032,15 @@ impl PyKitsune {
         }
     }
 
-    /// Legacy `Kitsune-py` alias returning a cloned snapshot of the live `KitNET` detector.
+    /// Legacy `Kitsune-py` alias returning a live `KitNET` view attached to this pipeline.
+    ///
+    /// Reads and mutates the same underlying `KitNET` anomaly detector as this `Kitsune` instance.
     #[getter]
     #[pyo3(name = "AnomDetector")]
-    fn anom_detector_compat(&self) -> PyKitNET {
-        self.clone_anom_detector()
+    fn anom_detector_compat(slf: Bound<'_, Self>) -> PyKitNET {
+        PyKitNET {
+            inner: PyKitNetInner::Attached(slf.unbind()),
+        }
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

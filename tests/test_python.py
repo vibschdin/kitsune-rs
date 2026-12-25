@@ -355,6 +355,145 @@ def test_kitsune_fe_live_view(tmp_path: Path) -> None:
     assert len(fe_ctx.get_next_vector()) == 0
 
 
+def test_live_anom_detector_and_nstat_views(tmp_path: Path) -> None:
+    import gc
+    import weakref
+
+    pcap_path = _make_synthetic_pcap(
+        tmp_path / "live_views.pcap", n_benign=25, n_attack=5
+    )
+
+    # 1. Kitsune.AnomDetector is a live KitNET view (bidirectional mutations + batch)
+    k = Kitsune(pcap_path, fm_grace_period=4, ad_grace_period=6)
+    ad = k.AnomDetector
+    assert isinstance(ad, KitNET)
+    assert ad.n == k.num_features == 100
+    assert ad.n_trained == 0
+    assert ad.phase == k.phase == "feature_mapping"
+
+    # Advancing Kitsune updates the previously grabbed AnomDetector handle immediately
+    for _ in range(11):
+        assert k.proc_next_packet() == 0.0
+    assert ad.n_trained == 11
+    assert ad.phase == k.phase == "executing"
+    assert ad.v == k.feature_map
+    assert ad.max_train_rmse == k.max_train_rmse > 0.0
+
+    # Mutating AnomDetector directly mutates Kitsune's live detector state
+    probe = np.ones(100, dtype=np.float64)
+    exec_score = ad.execute(probe)
+    assert exec_score > 0.0
+    assert k.n_executed == ad.n_executed == 1
+
+    batch_scores = ad.execute_batch(np.ones((3, 100), dtype=np.float64))
+    assert batch_scores.shape == (3,)
+    assert k.n_executed == ad.n_executed == 4
+
+    ad.calibrate_benign(0.05)
+    assert ad.log_normal_mean == k.log_normal_mean
+    assert ad.to_json() == k.to_model_json()
+
+    # Passing a live AnomDetector view as `model=` snapshots cleanly into a new Kitsune
+    k_copy = Kitsune(pcap_path, model=ad)
+    assert k_copy.phase == "executing"
+    assert k_copy.n_executed == 4
+    assert k_copy.next_packet() is not None
+    assert k_copy.n_executed == 5
+    assert k.n_executed == ad.n_executed == 4
+
+    # Explicit clone_anom_detector() stays an independent snapshot
+    snap_ad = k.clone_anom_detector()
+    snap_ad.execute(probe)
+    assert snap_ad.n_executed == 5
+    assert k.n_executed == ad.n_executed == 4
+
+    # 2. Standalone FeatureExtractor.nstat is a live NetStat view
+    fe = FeatureExtractor(pcap_path)
+    ns = fe.nstat
+    assert isinstance(ns, NetStat)
+    assert ns.total_entries == fe.total_entries == 0
+
+    assert fe.get_next_vector().shape == (100,)
+    assert ns.total_entries == fe.total_entries > 0
+
+    ns.set_max_entries(180)
+    assert fe.max_entries == ns.max_entries == 180
+    ns.set_eviction(cleanup_interval=10, cutoff_weight=1e-3, evict_on_full=True)
+
+    before_entries = fe.total_entries
+    ns.update_get_stats(
+        0,
+        "11:22:33:44:55:66",
+        "66:55:44:33:22:11",
+        "192.168.99.1",
+        "12345",
+        "192.168.99.2",
+        "80",
+        128.0,
+        1700000005.0,
+    )
+    assert fe.total_entries == ns.total_entries > before_entries
+
+    # Explicit clone_net_stat() stays an independent snapshot
+    snap_ns = fe.clone_net_stat()
+    snap_ns.set_max_entries(90)
+    assert snap_ns.max_entries == 90
+    assert fe.max_entries == ns.max_entries == 180
+
+    assert ns.clean_old_records(1e-3, 1e12) > 0
+    assert fe.total_entries == ns.total_entries == 0
+    fe.close()
+
+    # 3. Kitsune.FE.nstat is a live NetStat view attached to the live Kitsune pipeline
+    k_ns = k.FE.nstat
+    assert isinstance(k_ns, NetStat)
+    assert k_ns.total_entries == k.total_entries > 0
+
+    k_ns.set_max_entries(220)
+    assert k.max_entries == k.FE.max_entries == k_ns.max_entries == 220
+
+    before_k_entries = k.total_entries
+    k_ns.updateGetStats(
+        0,
+        "aa:aa:aa:aa:aa:aa",
+        "bb:bb:bb:bb:bb:bb",
+        "172.16.0.1",
+        "5555",
+        "172.16.0.2",
+        "443",
+        256.0,
+        1700000010.0,
+    )
+    assert (
+        k.total_entries == k.FE.total_entries == k_ns.total_entries > before_k_entries
+    )
+    assert k_ns.clean_old_records(1e-3, 1e12) > 0
+    assert k.total_entries == k.FE.total_entries == k_ns.total_entries == 0
+    k.close()
+
+    # 4. Cyclic references through AnomDetector and nstat views are GC-collected
+    class SubKitsune(Kitsune):
+        pass
+
+    class SubFE(FeatureExtractor):
+        pass
+
+    sub_k = SubKitsune(pcap_path, fm_grace_period=4, ad_grace_period=4)
+    sub_k.cached_ad = sub_k.AnomDetector  # type: ignore[attr-defined]
+    sub_k.cached_ns = sub_k.FE.nstat  # type: ignore[attr-defined]
+    ref_k = weakref.ref(sub_k)
+    del sub_k
+
+    sub_fe = SubFE(pcap_path)
+    sub_fe.cached_ns = sub_fe.nstat  # type: ignore[attr-defined]
+    ref_fe = weakref.ref(sub_fe)
+    del sub_fe
+
+    gc.collect()
+    assert ref_k() is None
+    assert ref_fe() is None
+
+
 def test_eviction_modes_thresholds_and_pretrained_model(tmp_path: Path) -> None:
     pcap_path = _make_synthetic_pcap(tmp_path / "full.pcap", n_benign=90, n_attack=20)
 

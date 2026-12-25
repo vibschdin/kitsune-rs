@@ -482,6 +482,14 @@ impl<R: BufRead> FeatureExtractor<R> {
         &self.nstat
     }
 
+    /// Mutable access to the underlying [`NetStat`] engine for live Python
+    /// `FeatureExtractor.nstat` views.
+    #[cfg(feature = "python")]
+    #[inline]
+    pub(crate) fn net_stat_mut(&mut self) -> &mut NetStat {
+        &mut self.nstat
+    }
+
     /// Sets or clears a hard global entry cap (`>= 7`) across all underlying AfterImage tables.
     #[inline]
     pub fn set_max_entries(&mut self, max_entries: Option<usize>) -> Result<()> {

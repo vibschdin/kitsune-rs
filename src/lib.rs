@@ -463,6 +463,14 @@ impl<R: BufRead> Kitsune<R> {
         &self.anom_detector
     }
 
+    /// Mutable reference to the underlying [`KitNET`] anomaly detector for live Python
+    /// `Kitsune.AnomDetector` views.
+    #[cfg(feature = "python")]
+    #[inline]
+    pub(crate) fn anom_detector_mut(&mut self) -> &mut KitNET {
+        &mut self.anom_detector
+    }
+
     /// Incorporates an additional benign RMSE sample into the live [`KitNET`] log-normal calibrator.
     #[inline]
     pub fn calibrate_benign(&mut self, rmse: f64) {
