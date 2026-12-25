@@ -1239,3 +1239,66 @@ def test_bool_limit_rejection_and_state_eviction_apis(tmp_path: Path) -> None:
             i * 0.001,
         )
         assert ns_ev.total_entries <= 20
+
+
+def test_readonly_kitnet_hyperparams_and_netstat_lambdas(tmp_path: Path) -> None:
+    # 1. KitNET learning_rate/lr & hidden_ratio/hr (default, custom, serde, read-only)
+    kn_default = KitNET(4)
+    assert kn_default.learning_rate == kn_default.lr == 0.1
+    assert kn_default.hidden_ratio == kn_default.hr == 0.75
+
+    kn_custom = KitNET(
+        4,
+        max_autoencoder_size=2,
+        learning_rate=0.05,
+        hidden_ratio=0.5,
+        feature_map=[[0, 1], [2, 3]],
+    )
+    assert kn_custom.learning_rate == kn_custom.lr == 0.05
+    assert kn_custom.hidden_ratio == kn_custom.hr == 0.5
+
+    kn_restored = KitNET.from_json(kn_custom.to_json())
+    assert kn_restored.learning_rate == kn_restored.lr == 0.05
+    assert kn_restored.hidden_ratio == kn_restored.hr == 0.5
+
+    for attr in ("learning_rate", "lr", "hidden_ratio", "hr"):
+        with pytest.raises(AttributeError):
+            setattr(kn_custom, attr, 0.25)
+
+    # 2. NetStat lambdas/Lambdas (default, custom, scalar, serde, read-only, copy)
+    ns_default = NetStat()
+    assert ns_default.lambdas == ns_default.Lambdas == [5.0, 3.0, 1.0, 0.1, 0.01]
+
+    ns_custom = netStat(Lambdas=[2.0, 0.5])
+    assert ns_custom.lambdas == ns_custom.Lambdas == [2.0, 0.5]
+
+    ns_scalar = NetStat(lambdas=1.5)
+    assert ns_scalar.lambdas == ns_scalar.Lambdas == [1.5]
+
+    ns_restored = NetStat.from_json(ns_custom.to_json())
+    assert ns_restored.lambdas == ns_restored.Lambdas == [2.0, 0.5]
+
+    leaked = ns_custom.lambdas
+    leaked.append(99.0)
+    assert ns_custom.lambdas == ns_custom.Lambdas == [2.0, 0.5]
+
+    for attr in ("lambdas", "Lambdas"):
+        with pytest.raises(AttributeError):
+            setattr(ns_custom, attr, [1.0])
+
+    # 3. Attached live views (FE.nstat, Kitsune.FE.nstat, Kitsune.AnomDetector)
+    pcap_path = _make_synthetic_pcap(tmp_path / "props.pcap", n_benign=10, n_attack=0)
+    with FeatureExtractor(pcap_path, lambdas=[4.0, 0.2]) as fe:
+        assert fe.nstat.lambdas == fe.nstat.Lambdas == [4.0, 0.2]
+
+    with Kitsune(
+        pcap_path,
+        fm_grace_period=4,
+        ad_grace_period=4,
+        learning_rate=0.02,
+        hidden_ratio=0.6,
+        lambdas=[3.0, 0.5],
+    ) as k:
+        assert k.AnomDetector.learning_rate == k.AnomDetector.lr == 0.02
+        assert k.AnomDetector.hidden_ratio == k.AnomDetector.hr == 0.6
+        assert k.FE.nstat.lambdas == k.FE.nstat.Lambdas == [3.0, 0.5]

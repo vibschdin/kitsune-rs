@@ -602,6 +602,28 @@ impl PyKitNET {
     }
 
     #[getter]
+    fn learning_rate(&self, py: Python<'_>) -> PyResult<f64> {
+        self.with_kitnet(py, KitNET::learning_rate)
+    }
+
+    /// Legacy `KitNET-py` alias for `learning_rate`.
+    #[getter]
+    fn lr(&self, py: Python<'_>) -> PyResult<f64> {
+        self.with_kitnet(py, KitNET::learning_rate)
+    }
+
+    #[getter]
+    fn hidden_ratio(&self, py: Python<'_>) -> PyResult<f64> {
+        self.with_kitnet(py, KitNET::hidden_ratio)
+    }
+
+    /// Legacy `KitNET-py` alias for `hidden_ratio`.
+    #[getter]
+    fn hr(&self, py: Python<'_>) -> PyResult<f64> {
+        self.with_kitnet(py, KitNET::hidden_ratio)
+    }
+
+    #[getter]
     fn cal_grace_period(&self, py: Python<'_>) -> PyResult<usize> {
         self.with_kitnet(py, KitNET::cal_grace_period)
     }
@@ -1091,6 +1113,19 @@ impl PyNetStat {
     #[getter]
     fn num_features(&self, py: Python<'_>) -> PyResult<usize> {
         self.with_net_stat(py, NetStat::num_features)
+    }
+
+    /// Returns a copy of the configured AfterImage decay factors (λ values).
+    #[getter]
+    fn lambdas(&self, py: Python<'_>) -> PyResult<Vec<f64>> {
+        self.with_net_stat(py, |ns| ns.lambdas().to_vec())
+    }
+
+    /// Legacy `Kitsune-py` alias for `lambdas` (returns a copy of the decay factors).
+    #[getter]
+    #[pyo3(name = "Lambdas")]
+    fn lambdas_compat(&self, py: Python<'_>) -> PyResult<Vec<f64>> {
+        self.with_net_stat(py, |ns| ns.lambdas().to_vec())
     }
 
     #[getter]

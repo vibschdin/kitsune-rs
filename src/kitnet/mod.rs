@@ -300,6 +300,18 @@ impl KitNET {
         self.ad_grace_period
     }
 
+    /// Configured SGD learning rate (`lr`) shared by all autoencoders.
+    #[inline]
+    pub fn learning_rate(&self) -> f64 {
+        self.lr
+    }
+
+    /// Configured hidden-to-visible neuron ratio (`hr`) shared by all autoencoders.
+    #[inline]
+    pub fn hidden_ratio(&self) -> f64 {
+        self.hr
+    }
+
     /// Configured post-training frozen-weight calibration window (`0` = disabled).
     #[inline]
     pub fn cal_grace_period(&self) -> usize {

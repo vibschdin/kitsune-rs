@@ -2424,3 +2424,27 @@ fn test_paper_cov_cor_clust_overflow_json_and_utf8_bom_tsv() {
     assert!(kitsune.set_eviction(Some(0), 1e-3, true).is_err());
     assert!(kitsune.proc_next_packet().unwrap().is_some());
 }
+
+#[test]
+fn kitnet_hyperparameter_getters() {
+    let default_kn = kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig::new(4)).unwrap();
+    assert_eq!(default_kn.learning_rate(), 0.1);
+    assert_eq!(default_kn.hidden_ratio(), 0.75);
+
+    let custom_kn = kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig {
+        learning_rate: 0.05,
+        hidden_ratio: 0.5,
+        feature_map: Some(vec![vec![0, 1], vec![2, 3]]),
+        ..kitsune_rs::KitNetConfig::new(4)
+    })
+    .unwrap();
+    assert_eq!(custom_kn.learning_rate(), 0.05);
+    assert_eq!(custom_kn.hidden_ratio(), 0.5);
+
+    #[cfg(feature = "serde")]
+    {
+        let restored = kitsune_rs::KitNET::from_json(&custom_kn.to_json().unwrap()).unwrap();
+        assert_eq!(restored.learning_rate(), 0.05);
+        assert_eq!(restored.hidden_ratio(), 0.5);
+    }
+}
