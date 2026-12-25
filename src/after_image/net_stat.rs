@@ -56,7 +56,8 @@ fn default_cutoff_weight() -> f64 {
 impl Default for NetStat {
     fn default() -> Self {
         // Matches FeatureExtractor.py defaults (maxHost = 100_000_000_000, maxSess = 100_000_000_000)
-        Self::with_feature_extractor_defaults()
+        let max_limit = usize::MAX / 2;
+        Self::new_unchecked(None, max_limit, max_limit)
     }
 }
 
@@ -119,12 +120,6 @@ impl NetStat {
             key_buf1: String::with_capacity(96),
             key_buf2: String::with_capacity(96),
         }
-    }
-
-    /// Creates a `NetStat` configured identically to `FeatureExtractor.py`.
-    pub fn with_feature_extractor_defaults() -> Self {
-        let max_limit = usize::MAX / 2;
-        Self::new_unchecked(None, max_limit, max_limit)
     }
 
     /// Returns the active [`AfterImageMode`].

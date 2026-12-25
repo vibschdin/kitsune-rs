@@ -53,14 +53,16 @@ impl Default for AutoencoderParams {
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct DenoisingAutoencoder {
     params: AutoencoderParams,
-    n_visible: usize,
-    n_hidden: usize,
     #[cfg_attr(feature = "serde", serde(with = "norm_serde::max"))]
     norm_max: Vec<f64>,
     #[cfg_attr(feature = "serde", serde(with = "norm_serde::min"))]
     norm_min: Vec<f64>,
     n_trained: usize,
-    rng: Mt19937,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    rng: Option<Mt19937>,
     /// Flattened row-major `(n_visible, n_hidden)` weight matrix `W`.
     w: Vec<f64>,
     hbias: Vec<f64>,
@@ -177,10 +179,10 @@ impl DenoisingAutoencoder {
             w.push(rng.uniform(-a, a));
         }
 
+        let rng = (params.corruption_level > 0.0).then_some(rng);
+
         Ok(Self {
             params,
-            n_visible: n_vis,
-            n_hidden: n_hid,
             norm_max: vec![f64::NEG_INFINITY; n_vis],
             norm_min: vec![f64::INFINITY; n_vis],
             n_trained: 0,
@@ -199,13 +201,13 @@ impl DenoisingAutoencoder {
     /// Number of visible neurons.
     #[inline]
     pub fn n_visible(&self) -> usize {
-        self.n_visible
+        self.params.n_visible
     }
 
     /// Number of hidden neurons.
     #[inline]
     pub fn n_hidden(&self) -> usize {
-        self.n_hidden
+        self.params.n_hidden
     }
 
     /// Number of training instances processed so far.
@@ -228,14 +230,11 @@ impl DenoisingAutoencoder {
 
     #[cfg(feature = "serde")]
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.n_visible == 0 || self.n_hidden == 0 {
+        let n_vis = self.params.n_visible;
+        let n_hid = self.params.n_hidden;
+        if n_vis == 0 || n_hid == 0 {
             return Err(KitsuneError::InvalidParameter(
                 "DenoisingAutoencoder dimensions must be positive".into(),
-            ));
-        }
-        if self.params.n_visible != self.n_visible || self.params.n_hidden != self.n_hidden {
-            return Err(KitsuneError::InvalidParameter(
-                "DenoisingAutoencoder params do not match layer dimensions".into(),
             ));
         }
         if self.params.lr <= 0.0 || !self.params.lr.is_finite() {
@@ -248,21 +247,27 @@ impl DenoisingAutoencoder {
                 "DenoisingAutoencoder corruption_level must be in [0.0, 1.0)".into(),
             ));
         }
-        let expected_w = self.n_visible.checked_mul(self.n_hidden).ok_or_else(|| {
+        if self.params.corruption_level > 0.0 && self.rng.is_none() {
+            return Err(KitsuneError::InvalidParameter(
+                "DenoisingAutoencoder deserialized state with corruption_level > 0 is missing rng"
+                    .into(),
+            ));
+        }
+        let expected_w = n_vis.checked_mul(n_hid).ok_or_else(|| {
             KitsuneError::InvalidParameter("DenoisingAutoencoder weight dimensions overflow".into())
         })?;
         if self.w.len() != expected_w
-            || self.hbias.len() != self.n_hidden
-            || self.vbias.len() != self.n_visible
-            || self.norm_max.len() != self.n_visible
-            || self.norm_min.len() != self.n_visible
+            || self.hbias.len() != n_hid
+            || self.vbias.len() != n_vis
+            || self.norm_max.len() != n_vis
+            || self.norm_min.len() != n_vis
         {
             return Err(KitsuneError::InvalidParameter(
                 "DenoisingAutoencoder deserialized state has inconsistent buffer dimensions".into(),
             ));
         }
         if self.n_trained > 0 {
-            for i in 0..self.n_visible {
+            for i in 0..n_vis {
                 if !self.norm_min[i].is_finite()
                     || !self.norm_max[i].is_finite()
                     || self.norm_min[i] > self.norm_max[i]
@@ -277,23 +282,26 @@ impl DenoisingAutoencoder {
     }
 
     fn ensure_scratch(&mut self) {
-        if self.buf_x.len() != self.n_visible {
-            self.buf_x.resize(self.n_visible, 0.0);
-            self.buf_tilde.resize(self.n_visible, 0.0);
-            self.buf_lh2.resize(self.n_visible, 0.0);
+        let n_vis = self.params.n_visible;
+        let n_hid = self.params.n_hidden;
+        if self.buf_x.len() != n_vis {
+            self.buf_x.resize(n_vis, 0.0);
+            self.buf_tilde.resize(n_vis, 0.0);
+            self.buf_lh2.resize(n_vis, 0.0);
         }
-        if self.buf_y.len() != self.n_hidden {
-            self.buf_y.resize(self.n_hidden, 0.0);
-            self.buf_lh1.resize(self.n_hidden, 0.0);
+        if self.buf_y.len() != n_hid {
+            self.buf_y.resize(n_hid, 0.0);
+            self.buf_lh1.resize(n_hid, 0.0);
         }
     }
 
     /// Performs a single online SGD training step on `x` and returns the training RMSE.
     pub fn train(&mut self, x: &[f64]) -> Result<f64> {
-        if x.len() != self.n_visible {
+        let n_vis = self.params.n_visible;
+        let n_hid = self.params.n_hidden;
+        if x.len() != n_vis {
             return Err(KitsuneError::InvalidParameter(format!(
-                "Autoencoder expected input of length {}, got {}",
-                self.n_visible,
+                "Autoencoder expected input of length {n_vis}, got {}",
                 x.len()
             )));
         }
@@ -304,9 +312,6 @@ impl DenoisingAutoencoder {
         }
         self.ensure_scratch();
         self.n_trained += 1;
-
-        let n_vis = self.n_visible;
-        let n_hid = self.n_hidden;
 
         // 1. Update running min/max and 0-1 normalize
         let corrupt = self.params.corruption_level;
@@ -321,7 +326,10 @@ impl DenoisingAutoencoder {
             let xn = (xi - self.norm_min[i]) / (self.norm_max[i] - self.norm_min[i] + NORM_EPS);
             self.buf_x[i] = xn;
             if corrupt > 0.0 {
-                self.buf_tilde[i] = self.rng.bernoulli(1.0 - corrupt) * xn;
+                let rng = self
+                    .rng
+                    .get_or_insert_with(|| Mt19937::new(self.params.seed));
+                self.buf_tilde[i] = rng.bernoulli(1.0 - corrupt) * xn;
             } else {
                 self.buf_tilde[i] = xn;
             }
@@ -389,10 +397,11 @@ impl DenoisingAutoencoder {
 
     /// Reconstructs an already `[0, 1]`-normalized input vector `x_norm`.
     pub fn reconstruct(&self, x_norm: &[f64]) -> Result<Vec<f64>> {
-        if x_norm.len() != self.n_visible {
+        let n_vis = self.params.n_visible;
+        let n_hid = self.params.n_hidden;
+        if x_norm.len() != n_vis {
             return Err(KitsuneError::InvalidParameter(format!(
-                "Autoencoder expected input of length {}, got {}",
-                self.n_visible,
+                "Autoencoder expected input of length {n_vis}, got {}",
                 x_norm.len()
             )));
         }
@@ -401,8 +410,6 @@ impl DenoisingAutoencoder {
                 "Autoencoder reconstruct input contains non-finite value {bad} at index {idx}"
             )));
         }
-        let n_vis = self.n_visible;
-        let n_hid = self.n_hidden;
 
         let mut y = self.hbias.clone();
         for (i, &xi) in x_norm.iter().enumerate() {
@@ -431,10 +438,11 @@ impl DenoisingAutoencoder {
     ///
     /// Thread-safe (`&self`) and zero-allocation for typical autoencoder sizes (`≤ 64` units).
     pub fn execute(&self, x: &[f64]) -> Result<f64> {
-        if x.len() != self.n_visible {
+        let n_vis = self.params.n_visible;
+        let n_hid = self.params.n_hidden;
+        if x.len() != n_vis {
             return Err(KitsuneError::InvalidParameter(format!(
-                "Autoencoder expected input of length {}, got {}",
-                self.n_visible,
+                "Autoencoder expected input of length {n_vis}, got {}",
                 x.len()
             )));
         }
@@ -443,15 +451,9 @@ impl DenoisingAutoencoder {
                 "Autoencoder execute input contains non-finite value {bad} at index {idx}"
             )));
         }
-        if self.n_trained < self.params.grace_period {
+        if self.n_trained == 0 || self.n_trained < self.params.grace_period {
             return Ok(0.0);
         }
-        if self.n_trained == 0 {
-            return Ok(0.0);
-        }
-
-        let n_vis = self.n_visible;
-        let n_hid = self.n_hidden;
 
         if n_vis <= STACK_CAP && n_hid <= STACK_CAP {
             let mut x_norm = [0.0_f64; STACK_CAP];
@@ -466,8 +468,8 @@ impl DenoisingAutoencoder {
 
     #[inline]
     fn execute_with_bufs(&self, x: &[f64], x_norm: &mut [f64], y: &mut [f64]) -> f64 {
-        let n_vis = self.n_visible;
-        let n_hid = self.n_hidden;
+        let n_vis = self.params.n_visible;
+        let n_hid = self.params.n_hidden;
         y.copy_from_slice(&self.hbias);
 
         for i in 0..n_vis {
@@ -506,23 +508,20 @@ impl<'de> serde::Deserialize<'de> for DenoisingAutoencoder {
         #[derive(serde::Deserialize)]
         struct RawDenoisingAutoencoder {
             params: AutoencoderParams,
-            n_visible: usize,
-            n_hidden: usize,
             #[serde(with = "norm_serde::max")]
             norm_max: Vec<f64>,
             #[serde(with = "norm_serde::min")]
             norm_min: Vec<f64>,
             n_trained: usize,
-            rng: Mt19937,
+            #[serde(default)]
+            rng: Option<Mt19937>,
             w: Vec<f64>,
             hbias: Vec<f64>,
             vbias: Vec<f64>,
         }
         let raw = RawDenoisingAutoencoder::deserialize(deserializer)?;
-        let da = Self {
+        let mut da = Self {
             params: raw.params,
-            n_visible: raw.n_visible,
-            n_hidden: raw.n_hidden,
             norm_max: raw.norm_max,
             norm_min: raw.norm_min,
             n_trained: raw.n_trained,
@@ -537,6 +536,9 @@ impl<'de> serde::Deserialize<'de> for DenoisingAutoencoder {
             buf_lh1: Vec::new(),
         };
         da.validate().map_err(serde::de::Error::custom)?;
+        if da.params.corruption_level == 0.0 {
+            da.rng = None;
+        }
         Ok(da)
     }
 }

@@ -72,27 +72,6 @@ fn parse_limit(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
     ))
 }
 
-fn parse_ip_type(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u8>> {
-    let Some(any) = obj else {
-        return Ok(None);
-    };
-    if any.is_none() {
-        return Ok(None);
-    }
-    if let Ok(v) = any.extract::<u8>() {
-        return Ok(Some(v));
-    }
-    if let Ok(f) = any.extract::<f64>() {
-        if f.is_nan() {
-            return Ok(None);
-        }
-        if (0.0..=255.0).contains(&f) {
-            return Ok(Some(f as u8));
-        }
-    }
-    Ok(None)
-}
-
 fn parse_lambdas(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<f64>>> {
     let Some(any) = obj else {
         return Ok(None);
@@ -1001,11 +980,11 @@ impl PyNetStat {
         datagram_size: f64,
         timestamp: f64,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let ipt = parse_ip_type(ip_type)?;
+        let _ = ip_type;
         let vec = self
             .inner
             .update_get_stats(
-                ipt,
+                None,
                 src_mac,
                 dst_mac,
                 src_ip,

@@ -22,12 +22,6 @@ const MATRIX_A: u32 = 0x9908_b0df;
 const UPPER_MASK: u32 = 0x8000_0000;
 const LOWER_MASK: u32 = 0x7fff_ffff;
 
-impl Default for Mt19937 {
-    fn default() -> Self {
-        Self::new(1234)
-    }
-}
-
 impl Mt19937 {
     /// Creates a new `MT19937` generator initialized with `seed` (matches `np.random.RandomState(seed)`).
     pub fn new(seed: u32) -> Self {

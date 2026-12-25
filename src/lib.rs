@@ -82,7 +82,7 @@ pub use parser::{
 };
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor};
 use std::path::Path;
 
 /// Configuration for the end-to-end [`Kitsune`] packet anomaly detection pipeline.
@@ -316,30 +316,6 @@ impl Kitsune<BufReader<File>> {
         let fe = FeatureExtractor::open_with_net_stat(path, limit, snapshot.net_stat)?;
         Self::from_feature_extractor_with_model(fe, snapshot.kitnet)
     }
-
-    /// Convenience constructor matching `Kitsune.py`'s positional signature.
-    pub fn new<P: AsRef<Path>>(
-        path: P,
-        limit: Option<usize>,
-        max_autoencoder_size: usize,
-        fm_grace_period: Option<usize>,
-        ad_grace_period: usize,
-        learning_rate: f64,
-        hidden_ratio: f64,
-    ) -> Result<Self> {
-        Self::from_path(
-            path,
-            KitsuneConfig {
-                limit,
-                max_autoencoder_size,
-                fm_grace_period,
-                ad_grace_period,
-                learning_rate,
-                hidden_ratio,
-                ..Default::default()
-            },
-        )
-    }
 }
 
 impl<'a> Kitsune<Cursor<&'a [u8]>> {
@@ -372,73 +348,6 @@ impl<'a> Kitsune<Cursor<&'a [u8]>> {
     ) -> Result<Self> {
         let source = PacketSource::from_bytes(bytes)?;
         let fe = FeatureExtractor::from_source(source, limit, snapshot.net_stat);
-        Self::from_feature_extractor_with_model(fe, snapshot.kitnet)
-    }
-}
-
-impl<R: Read> Kitsune<BufReader<R>> {
-    /// Creates a streaming `Kitsune` pipeline over any [`Read`] stream and [`CaptureFormat`].
-    pub fn from_reader(reader: R, format: CaptureFormat, config: KitsuneConfig) -> Result<Self> {
-        let nstat = config.build_net_stat()?;
-        let fe = FeatureExtractor::from_reader_with_net_stat(reader, format, config.limit, nstat)?;
-        Self::from_feature_extractor(fe, config)
-    }
-
-    /// Creates a streaming `Kitsune` pipeline over any [`Read`] stream, auto-detecting capture format.
-    pub fn from_reader_auto(reader: R, config: KitsuneConfig) -> Result<Self> {
-        let nstat = config.build_net_stat()?;
-        let fe = FeatureExtractor::from_reader_auto(reader, config.limit, nstat)?;
-        Self::from_feature_extractor(fe, config)
-    }
-
-    /// Creates a streaming `Kitsune` pipeline over any [`Read`] stream and [`CaptureFormat`]
-    /// using a pre-trained [`KitNET`] model.
-    pub fn from_reader_with_model(
-        reader: R,
-        format: CaptureFormat,
-        model: KitNET,
-        config: KitsuneConfig,
-    ) -> Result<Self> {
-        let nstat = config.build_net_stat()?;
-        let fe = FeatureExtractor::from_reader_with_net_stat(reader, format, config.limit, nstat)?;
-        Self::from_feature_extractor_with_model(fe, model)
-    }
-
-    /// Creates a streaming `Kitsune` pipeline over any [`Read`] stream (auto-detecting format)
-    /// using a pre-trained [`KitNET`] model.
-    pub fn from_reader_auto_with_model(
-        reader: R,
-        model: KitNET,
-        config: KitsuneConfig,
-    ) -> Result<Self> {
-        let nstat = config.build_net_stat()?;
-        let fe = FeatureExtractor::from_reader_auto(reader, config.limit, nstat)?;
-        Self::from_feature_extractor_with_model(fe, model)
-    }
-
-    /// Creates a streaming `Kitsune` pipeline over any [`Read`] stream and [`CaptureFormat`]
-    /// using a warm-restart [`KitsuneSnapshot`].
-    #[cfg(feature = "serde")]
-    pub fn from_reader_with_snapshot(
-        reader: R,
-        format: CaptureFormat,
-        snapshot: KitsuneSnapshot,
-        limit: Option<usize>,
-    ) -> Result<Self> {
-        let fe =
-            FeatureExtractor::from_reader_with_net_stat(reader, format, limit, snapshot.net_stat)?;
-        Self::from_feature_extractor_with_model(fe, snapshot.kitnet)
-    }
-
-    /// Creates a streaming `Kitsune` pipeline over any [`Read`] stream (auto-detecting format)
-    /// using a warm-restart [`KitsuneSnapshot`].
-    #[cfg(feature = "serde")]
-    pub fn from_reader_auto_with_snapshot(
-        reader: R,
-        snapshot: KitsuneSnapshot,
-        limit: Option<usize>,
-    ) -> Result<Self> {
-        let fe = FeatureExtractor::from_reader_auto(reader, limit, snapshot.net_stat)?;
         Self::from_feature_extractor_with_model(fe, snapshot.kitnet)
     }
 }

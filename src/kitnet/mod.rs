@@ -121,7 +121,11 @@ pub struct KitNET {
     n_skipped_contaminated: usize,
     n_executed: usize,
     feature_map: Option<Vec<Vec<usize>>>,
-    fm: CorClust,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    fm: Option<CorClust>,
     ensemble_layer: Vec<DenoisingAutoencoder>,
     output_layer: Option<DenoisingAutoencoder>,
     max_train_rmse: f64,
@@ -203,6 +207,11 @@ impl KitNET {
             Self::validate_feature_map(fmap, cfg.n_features)?;
         }
 
+        let fm = cfg
+            .feature_map
+            .is_none()
+            .then(|| CorClust::new(cfg.n_features));
+
         let mut detector = Self {
             n: cfg.n_features,
             m,
@@ -219,7 +228,7 @@ impl KitNET {
             n_skipped_contaminated: 0,
             n_executed: 0,
             feature_map: cfg.feature_map,
-            fm: CorClust::new(cfg.n_features),
+            fm,
             ensemble_layer: Vec::new(),
             output_layer: None,
             max_train_rmse: 0.0,
@@ -564,10 +573,12 @@ impl KitNET {
         }
 
         let rmse = if self.n_trained <= self.fm_grace_period && self.feature_map.is_none() {
-            self.fm.update(x)?;
+            let fm = self.fm.as_mut().ok_or(KitsuneError::ModelNotReady)?;
+            fm.update(x)?;
             if self.n_trained == self.fm_grace_period {
-                let fmap = self.fm.cluster(self.m);
+                let fmap = fm.cluster(self.m);
                 self.feature_map = Some(fmap);
+                self.fm = None;
                 self.create_ad()?;
             }
             0.0
@@ -697,12 +708,14 @@ impl KitNET {
             ));
         }
         self.log_normal.validate()?;
-        if self.fm.num_features() != self.n {
-            return Err(KitsuneError::InvalidParameter(
-                "KitNET deserialized CorClust dimensionality does not match n_features".into(),
-            ));
+        if let Some(ref fm) = self.fm {
+            if fm.num_features() != self.n {
+                return Err(KitsuneError::InvalidParameter(
+                    "KitNET deserialized CorClust dimensionality does not match n_features".into(),
+                ));
+            }
+            fm.validate()?;
         }
-        self.fm.validate()?;
 
         match self.feature_map.as_ref() {
             Some(fmap) => {
@@ -738,6 +751,12 @@ impl KitNET {
                 }
             }
             None => {
+                if self.fm.is_none() {
+                    return Err(KitsuneError::InvalidParameter(
+                        "KitNET deserialized state without a feature_map is missing CorClust"
+                            .into(),
+                    ));
+                }
                 if !self.ensemble_layer.is_empty() || self.output_layer.is_some() {
                     return Err(KitsuneError::InvalidParameter(
                         "KitNET deserialized state has autoencoders without a feature_map".into(),
@@ -783,7 +802,8 @@ impl<'de> serde::Deserialize<'de> for KitNET {
             n_skipped_contaminated: usize,
             n_executed: usize,
             feature_map: Option<Vec<Vec<usize>>>,
-            fm: CorClust,
+            #[serde(default)]
+            fm: Option<CorClust>,
             ensemble_layer: Vec<DenoisingAutoencoder>,
             output_layer: Option<DenoisingAutoencoder>,
             #[serde(default)]
@@ -792,7 +812,7 @@ impl<'de> serde::Deserialize<'de> for KitNET {
             log_normal: LogNormalCalibrator,
         }
         let raw = RawKitNET::deserialize(deserializer)?;
-        let detector = Self {
+        let mut detector = Self {
             n: raw.n,
             m: raw.m,
             fm_grace_period: raw.fm_grace_period,
@@ -817,6 +837,9 @@ impl<'de> serde::Deserialize<'de> for KitNET {
             scratch_l1: Vec::new(),
         };
         detector.validate().map_err(serde::de::Error::custom)?;
+        if detector.feature_map.is_some() {
+            detector.fm = None;
+        }
         Ok(detector)
     }
 }

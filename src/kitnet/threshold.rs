@@ -168,14 +168,6 @@ impl<'de> serde::Deserialize<'de> for LogNormalCalibrator {
 
 /// Complementary error function `erfc(x)` accurate to `< 1.5e-15` across all `f64`
 /// (Cody's rational Chebyshev approximation, ACM TOMS Algorithm 715).
-#[inline]
-fn erfc_approx(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    erfc_cody(x)
-}
-
 #[allow(clippy::excessive_precision)]
 fn erfc_cody(x: f64) -> f64 {
     let ax = x.abs();
@@ -280,7 +272,7 @@ fn erfc_cody(x: f64) -> f64 {
 /// for arbitrarily large positive `z`.
 pub(crate) fn norm_log_sf(z: f64) -> f64 {
     if z <= 8.0 {
-        let sf = 0.5 * erfc_approx(z * FRAC_1_SQRT_2);
+        let sf = 0.5 * erfc_cody(z * FRAC_1_SQRT_2);
         sf.clamp(f64::MIN_POSITIVE, 1.0).ln()
     } else {
         // Asymptotic expansion: 1 - Φ(z) ~ φ(z)/z * (1 - 1/z^2 + 3/z^4 - 15/z^6 + 105/z^8)

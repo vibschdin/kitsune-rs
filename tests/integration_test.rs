@@ -1720,15 +1720,50 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
         }
         let kn_json = kn.to_json().unwrap();
         let mut val: serde_json::Value = serde_json::from_str(&kn_json).unwrap();
+        // Trained KitNET omits dead CorClust matrix and zero-corruption autoencoder RNG state
+        assert!(val.get("fm").is_none());
+        assert!(val["ensemble_layer"][0].get("rng").is_none());
         val["ensemble_layer"][0]["norm_min"][0] = serde_json::Value::Null;
         assert!(KitNET::from_json(&val.to_string()).is_err());
         assert!(serde_json::from_str::<KitNET>(&val.to_string()).is_err());
 
-        // Corrupted CorClust with negative c_rs must be rejected
-        let mut kn_bad_crs: serde_json::Value = serde_json::from_str(&kn_json).unwrap();
+        // Corrupted CorClust with negative c_rs (or missing fm before feature mapping) must be rejected
+        let mut kn_fm = KitNET::new(4, 2, Some(5), 5, 0.1, 0.75, None).unwrap();
+        kn_fm.process(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let kn_fm_json = kn_fm.to_json().unwrap();
+        let mut kn_bad_crs: serde_json::Value = serde_json::from_str(&kn_fm_json).unwrap();
         kn_bad_crs["fm"]["c_rs"][0] = serde_json::json!(-1.0);
         assert!(KitNET::from_json(&kn_bad_crs.to_string()).is_err());
         assert!(serde_json::from_str::<KitNET>(&kn_bad_crs.to_string()).is_err());
+
+        let mut kn_missing_fm: serde_json::Value = serde_json::from_str(&kn_fm_json).unwrap();
+        kn_missing_fm.as_object_mut().unwrap().remove("fm");
+        assert!(KitNET::from_json(&kn_missing_fm.to_string()).is_err());
+
+        // DenoisingAutoencoder with corruption_level > 0 retains rng across serde roundtrip and rejects missing rng
+        let mut da_corrupt = DenoisingAutoencoder::new(AutoencoderParams {
+            n_visible: 3,
+            n_hidden: 2,
+            lr: 0.1,
+            corruption_level: 0.2,
+            grace_period: 1,
+            hidden_ratio: None,
+            seed: 42,
+        })
+        .unwrap();
+        da_corrupt.train(&[1.0, 2.0, 3.0]).unwrap();
+        let da_json = serde_json::to_string(&da_corrupt).unwrap();
+        let mut da_val: serde_json::Value = serde_json::from_str(&da_json).unwrap();
+        assert!(da_val.get("rng").is_some());
+        let mut da_restored: DenoisingAutoencoder = serde_json::from_str(&da_json).unwrap();
+        assert!(
+            (da_corrupt.train(&[1.5, 2.5, 3.5]).unwrap()
+                - da_restored.train(&[1.5, 2.5, 3.5]).unwrap())
+            .abs()
+                < 1e-15
+        );
+        da_val.as_object_mut().unwrap().remove("rng");
+        assert!(serde_json::from_str::<DenoisingAutoencoder>(&da_val.to_string()).is_err());
 
         // Corrupted NetStat: sub-table mode mismatch, duplicate free_stats, asymmetric cov back-ref
         let mut ns_val: serde_json::Value = serde_json::from_str(&valid_json).unwrap();

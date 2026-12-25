@@ -60,12 +60,6 @@ impl AfterImageMode {
     }
 }
 
-/// Format a decay factor λ cleanly (e.g., `5.0` -> `"5"`, `0.1` -> `"0.1"`).
-#[inline]
-pub(crate) fn format_lambda(lambda: f64) -> String {
-    format!("{lambda}")
-}
-
 #[cfg(feature = "serde")]
 #[inline]
 fn default_nan() -> f64 {
@@ -242,10 +236,7 @@ impl IncStat {
     #[inline]
     pub fn allstats_1d_std(&mut self) -> [f64; 3] {
         let m = self.mean();
-        let v = self.var_stable();
-        self.cur_var = v;
-        let s = v.sqrt();
-        self.cur_std = s;
+        let s = self.var_stable().sqrt();
         [self.w, m, s]
     }
 }
@@ -828,7 +819,7 @@ impl IncStatDB {
             }
         }
         Err(KitsuneError::CapacityExceeded {
-            key: format!("{id}_{}", format_lambda(lambda)),
+            key: format!("{id}_{lambda}"),
             limit: self.limit,
         })
     }
@@ -1144,6 +1135,16 @@ impl IncStatDB {
     }
 
     #[inline]
+    fn insert_and_update_covs(&mut self, idx: usize, v: f64, t: f64) {
+        let v_eff = self.stat_mut(idx).insert_local(v, t);
+        let n_covs = self.stat(idx).covs.len();
+        for i in 0..n_covs {
+            let cov_idx = self.stat(idx).covs[i];
+            self.update_cov_by_index(cov_idx, idx, v_eff, t);
+        }
+    }
+
+    #[inline]
     pub(crate) fn update_indexed(
         &mut self,
         id: &str,
@@ -1158,27 +1159,8 @@ impl IncStatDB {
             )));
         }
         let idx = self.register(id, lambda, t, is_type_diff)?;
-        let v_eff = self.stat_mut(idx).insert_local(v, t);
-        let n_covs = self.stat(idx).covs.len();
-        for i in 0..n_covs {
-            let cov_idx = self.stat(idx).covs[i];
-            self.update_cov_by_index(cov_idx, idx, v_eff, t);
-        }
+        self.insert_and_update_covs(idx, v, t);
         Ok(idx)
-    }
-
-    /// Updates (or registers) stream `id` with observation `(t, v)`.
-    #[inline]
-    pub fn update(
-        &mut self,
-        id: &str,
-        t: f64,
-        v: f64,
-        lambda: f64,
-        is_type_diff: bool,
-    ) -> Result<()> {
-        self.update_indexed(id, t, v, lambda, is_type_diff)?;
-        Ok(())
     }
 
     #[inline]
@@ -1256,52 +1238,6 @@ impl IncStatDB {
         Ok(self.pull_1d_stats(idx))
     }
 
-    /// Updates correlative stats between `id1` and `id2` with `(t1, v1)` and returns `[cov, pcc]`.
-    #[inline]
-    pub fn update_get_2d_stats_level1(
-        &mut self,
-        id1: &str,
-        id2: &str,
-        t1: f64,
-        v1: f64,
-        lambda: f64,
-    ) -> Result<[f64; 2]> {
-        if !t1.is_finite() || !v1.is_finite() {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "AfterImage 2D observation must be finite, got t={t1}, v={v1}"
-            )));
-        }
-        let cov_idx = self.register_cov(id1, id2, lambda, t1, false)?;
-        let idx1 = self
-            .lookup_index(id1, self.resolve_lambda(lambda))
-            .expect("registered stream must exist");
-        self.update_cov_by_index(cov_idx, idx1, v1, t1);
-        Ok(self.cov_stats1(cov_idx))
-    }
-
-    /// Updates correlative stats between `id1` and `id2` with `(t1, v1)` and returns `[radius, magnitude, cov, pcc]`.
-    #[inline]
-    pub fn update_get_2d_stats_level2(
-        &mut self,
-        id1: &str,
-        id2: &str,
-        t1: f64,
-        v1: f64,
-        lambda: f64,
-    ) -> Result<[f64; 4]> {
-        if !t1.is_finite() || !v1.is_finite() {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "AfterImage 2D observation must be finite, got t={t1}, v={v1}"
-            )));
-        }
-        let cov_idx = self.register_cov(id1, id2, lambda, t1, false)?;
-        let idx1 = self
-            .lookup_index(id1, self.resolve_lambda(lambda))
-            .expect("registered stream must exist");
-        self.update_cov_by_index(cov_idx, idx1, v1, t1);
-        Ok(self.cov_stats2(cov_idx))
-    }
-
     /// Updates 1D and 2D stats for `(id1, id2)` with `(t1, v1)` and returns
     /// `[weight, mean, var_or_std, radius, magnitude, cov, pcc]`.
     #[inline]
@@ -1331,7 +1267,12 @@ impl IncStatDB {
             return Ok([s1[0], s1[1], s1[2], s2[0], s2[1], s2[2], s2[3]]);
         }
         let s1 = self.update_get_1d_stats(id1, t1, v1, lam, false)?;
-        let s2 = self.update_get_2d_stats_level2(id1, id2, t1, v1, lam)?;
+        let cov_idx = self.register_cov(id1, id2, lam, t1, false)?;
+        let idx1 = self
+            .lookup_index(id1, lam)
+            .expect("registered stream must exist");
+        self.update_cov_by_index(cov_idx, idx1, v1, t1);
+        let s2 = self.cov_stats2(cov_idx);
         Ok([s1[0], s1[1], s1[2], s2[0], s2[1], s2[2], s2[3]])
     }
 
@@ -1358,12 +1299,7 @@ impl IncStatDB {
                 .is_some_and(|slots| slots.get_all(lambda_bits, &mut idxs[..n]));
             if all_hit {
                 for (i, &idx) in idxs[..n].iter().enumerate() {
-                    let v_eff = self.stat_mut(idx).insert_local(v, t);
-                    let n_covs = self.stat(idx).covs.len();
-                    for c in 0..n_covs {
-                        let cov_idx = self.stat(idx).covs[c];
-                        self.update_cov_by_index(cov_idx, idx, v_eff, t);
-                    }
+                    self.insert_and_update_covs(idx, v, t);
                     let s = self.pull_1d_stats(idx);
                     let base = i * 3;
                     out[base..base + 3].copy_from_slice(&s);
@@ -1434,12 +1370,7 @@ impl IncStatDB {
                     for i in 0..n {
                         let idx1 = idxs1[i];
                         let idx2 = idxs2[i];
-                        let v_eff = self.stat_mut(idx1).insert_local(v, t);
-                        let n_covs = self.stat(idx1).covs.len();
-                        for c in 0..n_covs {
-                            let cov_idx = self.stat(idx1).covs[c];
-                            self.update_cov_by_index(cov_idx, idx1, v_eff, t);
-                        }
+                        self.insert_and_update_covs(idx1, v, t);
                         let s1 = self.pull_1d_stats(idx1);
                         let cov_idx = self.get_or_create_cov_for_indices(idx1, idx2, t);
                         self.update_cov_by_index(cov_idx, idx1, v, t);
@@ -1493,7 +1424,7 @@ impl IncStatDB {
 
     /// Generates 1D feature header names matching `AfterImage.py::getHeaders_1D`.
     pub fn get_headers_1d(&self, lambda: f64, has_id: bool) -> [String; 3] {
-        let lam = format_lambda(self.resolve_lambda(lambda));
+        let lam = self.resolve_lambda(lambda);
         let suffix = if has_id { "_0" } else { "" };
         [
             format!("{lam}_weight{suffix}"),
@@ -1504,7 +1435,7 @@ impl IncStatDB {
 
     /// Generates 1D+2D feature header names (`ver = 2`) matching `AfterImage.py::getHeaders_1D2D`.
     pub fn get_headers_1d2d(&self, lambda: f64) -> [String; 7] {
-        let lam = format_lambda(self.resolve_lambda(lambda));
+        let lam = self.resolve_lambda(lambda);
         let [h0, h1, h2] = self.get_headers_1d(lambda, true);
         [
             h0,

@@ -380,11 +380,7 @@ impl FeatureExtractor<BufReader<File>> {
     /// Opens a `.pcap`, `.pcapng`, or `.tsv` file with an optional packet `limit`.
     pub fn open<P: AsRef<Path>>(path: P, limit: Option<usize>) -> Result<Self> {
         let source = PacketSource::open(path)?;
-        Ok(Self::from_source(
-            source,
-            limit,
-            NetStat::with_feature_extractor_defaults(),
-        ))
+        Ok(Self::from_source(source, limit, NetStat::default()))
     }
 
     /// Opens a capture file with a custom [`NetStat`] configuration (custom `lambdas` and table limits).
@@ -401,12 +397,7 @@ impl FeatureExtractor<BufReader<File>> {
 impl<R: Read> FeatureExtractor<BufReader<R>> {
     /// Creates a `FeatureExtractor` from an arbitrary [`Read`] stream and [`CaptureFormat`].
     pub fn from_reader(reader: R, format: CaptureFormat, limit: Option<usize>) -> Result<Self> {
-        Self::from_reader_with_net_stat(
-            reader,
-            format,
-            limit,
-            NetStat::with_feature_extractor_defaults(),
-        )
+        Self::from_reader_with_net_stat(reader, format, limit, NetStat::default())
     }
 
     /// Creates a `FeatureExtractor` from an arbitrary [`Read`] stream, [`CaptureFormat`], and custom [`NetStat`].
