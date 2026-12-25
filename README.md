@@ -167,7 +167,7 @@ rmses = k.process_all()  # 1D numpy.ndarray of float64 RMSE scores
 exec_scores = rmses[55_001:]  # skip fm_grace + ad_grace + 1 grace-period packets
 print(f"Processed {len(rmses):,} packets | max RMSE = {np.max(exec_scores):.4f}")
 
-# Persist and reload a trained KitNET anomaly detector
+# Save the trained KitNET model to JSON for later inference
 k.save_model("kitnet_mirai.json")
 ```
 
