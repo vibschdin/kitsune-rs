@@ -284,6 +284,26 @@ fn write_csv_field<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
     }
 }
 
+/// Formats an `f64` feature value for CSV output using shortest lossless
+/// round-trip representation: fixed-point decimal for `[1e-4, 1e16)`,
+/// scientific notation outside that range (matching Python's `str(float)`),
+/// and normalizing `-0.0` to `0`.
+///
+/// Plain Rust `{val}` (`Display`) never switches to scientific notation, which
+/// expands heavily decayed AfterImage weights/variances (down to `~5e-324`) or
+/// very large values into 300+ character fields.
+fn write_csv_float<W: Write>(w: &mut W, val: f64) -> io::Result<()> {
+    if val == 0.0 {
+        return w.write_all(b"0");
+    }
+    let abs = val.abs();
+    if val.is_finite() && !(1e-4..1e16).contains(&abs) {
+        write!(w, "{val:e}")
+    } else {
+        write!(w, "{val}")
+    }
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -878,10 +898,76 @@ fn write_extracted_features_to<R: BufRead, W: Write>(
             if i > 0 {
                 writer.write_all(b",")?;
             }
-            write!(writer, "{val}")?;
+            write_csv_float(writer, val)?;
         }
         writer.write_all(b"\n")?;
     }
     writer.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_csv_float;
+
+    fn fmt(val: f64) -> String {
+        let mut buf = Vec::new();
+        write_csv_float(&mut buf, val).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn test_write_csv_float_formatting_and_roundtrip() {
+        assert_eq!(fmt(0.0), "0");
+        assert_eq!(fmt(-0.0), "0");
+        assert_eq!(fmt(1.0), "1");
+        assert_eq!(fmt(60.0), "60");
+        assert_eq!(fmt(1e-4), "0.0001");
+        assert_eq!(fmt(-1e-4), "-0.0001");
+        assert_eq!(fmt(1e-5), "1e-5");
+        assert_eq!(fmt(-1e-20), "-1e-20");
+        assert_eq!(fmt(9.094947017729282e-13), "9.094947017729282e-13");
+        assert_eq!(fmt(f64::from_bits(1)), "5e-324");
+        assert_eq!(fmt(1e15), "1000000000000000");
+        assert_eq!(fmt(1e16), "1e16");
+        assert_eq!(fmt(-1e16), "-1e16");
+        assert_eq!(fmt(f64::MAX), "1.7976931348623157e308");
+        assert_eq!(fmt(f64::INFINITY), "inf");
+        assert_eq!(fmt(f64::NEG_INFINITY), "-inf");
+        assert_eq!(fmt(f64::NAN), "NaN");
+
+        let samples = [
+            0.0,
+            1.0,
+            -1.0,
+            0.5,
+            1e-4_f64.next_down(),
+            1e-4,
+            1e-4_f64.next_up(),
+            1e16_f64.next_down(),
+            1e16,
+            1e16_f64.next_up(),
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            1.3547547e-316,
+            9.094947017729282e-13,
+            f64::MAX,
+            f64::MIN,
+        ];
+        for val in samples {
+            let s = fmt(val);
+            assert!(
+                s.len() <= 24,
+                "formatted field too long ({} chars) for {val:e}: {s}",
+                s.len()
+            );
+            let parsed: f64 = s.parse().unwrap();
+            assert_eq!(
+                parsed.to_bits(),
+                val.to_bits(),
+                "roundtrip mismatch for {s}"
+            );
+        }
+    }
 }
