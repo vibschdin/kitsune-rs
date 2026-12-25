@@ -137,31 +137,6 @@ pub struct KitNET {
 }
 
 impl KitNET {
-    /// Creates a new `KitNET` instance with explicit parameters (mirrors `KitNET.__init__`).
-    pub fn new(
-        n_features: usize,
-        max_autoencoder_size: usize,
-        fm_grace_period: Option<usize>,
-        ad_grace_period: usize,
-        learning_rate: f64,
-        hidden_ratio: f64,
-        feature_map: Option<Vec<Vec<usize>>>,
-    ) -> Result<Self> {
-        Self::from_config(KitNetConfig {
-            n_features,
-            max_autoencoder_size,
-            fm_grace_period,
-            ad_grace_period,
-            cal_grace_period: 0,
-            train_threshold: None,
-            extend_grace_on_skip: false,
-            learning_rate,
-            hidden_ratio,
-            feature_map,
-            seed: 1234,
-        })
-    }
-
     /// Constructs a `KitNET` detector from a [`KitNetConfig`].
     pub fn from_config(cfg: KitNetConfig) -> Result<Self> {
         if cfg.n_features == 0 {

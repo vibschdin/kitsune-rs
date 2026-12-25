@@ -99,7 +99,6 @@ fn main() {
                 "00:11:22:33:44:66"
             };
             ns.update_get_stats_into(
-                Some(0),
                 smac,
                 "aa:bb:cc:dd:ee:ff",
                 sip,

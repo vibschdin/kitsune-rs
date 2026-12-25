@@ -421,7 +421,13 @@ fn test_cor_clust_nonzero_constant_features_exact_zero_residual() {
 #[cfg(feature = "serde")]
 #[test]
 fn test_kitnet_json_roundtrip() {
-    let mut kn = KitNET::new(8, 4, Some(20), 40, 0.1, 0.75, None).unwrap();
+    let mut kn = KitNET::from_config(kitsune_rs::KitNetConfig {
+        max_autoencoder_size: 4,
+        fm_grace_period: Some(20),
+        ad_grace_period: 40,
+        ..kitsune_rs::KitNetConfig::new(8)
+    })
+    .unwrap();
     for i in 0..70 {
         let v = (i as f64) * 0.1;
         let x = [v, v * 2.0, 1.0, 0.5, v.sin(), v.cos(), 3.0, 4.0];
@@ -462,7 +468,6 @@ fn test_parameter_and_slice_validation() {
     let mut short_buf = [0.0_f64; 10];
     assert!(ns
         .update_get_stats_into(
-            Some(0),
             "00:11:22:33:44:55",
             "aa:bb:cc:dd:ee:ff",
             "10.0.0.1",
@@ -502,7 +507,12 @@ frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.
     }
 
     // Reject n_features that would overflow n*n correlation matrix
-    assert!(kitsune_rs::KitNET::new(usize::MAX, 10, Some(5), 10, 0.1, 0.75, None).is_err());
+    assert!(kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig {
+        fm_grace_period: Some(5),
+        ad_grace_period: 10,
+        ..kitsune_rs::KitNetConfig::new(usize::MAX)
+    })
+    .is_err());
 }
 
 #[test]
@@ -591,7 +601,13 @@ fn test_pcapng_idb_tsresol_and_tsoffset_and_close() {
 #[test]
 fn test_serde_untrained_kitnet_and_netstat_and_validation() {
     // 1. KitNET serialized right after FM (before any AD training, norm_min=+inf / norm_max=-inf)
-    let mut kn = KitNET::new(6, 3, Some(5), 10, 0.1, 0.75, None).unwrap();
+    let mut kn = KitNET::from_config(kitsune_rs::KitNetConfig {
+        max_autoencoder_size: 3,
+        fm_grace_period: Some(5),
+        ad_grace_period: 10,
+        ..kitsune_rs::KitNetConfig::new(6)
+    })
+    .unwrap();
     for i in 0..6 {
         let f = i as f64;
         kn.process(&[f, f * 2.0, 1.0, 2.0, f + 0.5, 3.0]).unwrap();
@@ -610,15 +626,13 @@ fn test_serde_untrained_kitnet_and_netstat_and_validation() {
     }
 
     // 2. KitNET with custom feature_map before any training
-    let kn_custom = KitNET::new(
-        4,
-        2,
-        Some(0),
-        5,
-        0.1,
-        0.75,
-        Some(vec![vec![0, 1], vec![2, 3]]),
-    )
+    let kn_custom = KitNET::from_config(kitsune_rs::KitNetConfig {
+        max_autoencoder_size: 2,
+        fm_grace_period: Some(0),
+        ad_grace_period: 5,
+        feature_map: Some(vec![vec![0, 1], vec![2, 3]]),
+        ..kitsune_rs::KitNetConfig::new(4)
+    })
     .unwrap();
     let restored_custom = KitNET::from_json(&kn_custom.to_json().unwrap()).unwrap();
     assert_eq!(restored_custom.num_autoencoders(), 2);
@@ -631,7 +645,6 @@ fn test_serde_untrained_kitnet_and_netstat_and_validation() {
     let mut ns = NetStat::default();
     let _ = ns
         .update_get_stats(
-            Some(0),
             "00:11:22:33:44:55",
             "aa:bb:cc:dd:ee:ff",
             "10.0.0.1",
@@ -646,7 +659,6 @@ fn test_serde_untrained_kitnet_and_netstat_and_validation() {
     let mut ns_restored: NetStat = serde_json::from_str(&ns_json).unwrap();
     let v1 = ns
         .update_get_stats(
-            Some(0),
             "00:11:22:33:44:55",
             "aa:bb:cc:dd:ee:ff",
             "10.0.0.1",
@@ -659,7 +671,6 @@ fn test_serde_untrained_kitnet_and_netstat_and_validation() {
         .unwrap();
     let v2 = ns_restored
         .update_get_stats(
-            Some(0),
             "00:11:22:33:44:55",
             "aa:bb:cc:dd:ee:ff",
             "10.0.0.1",
@@ -697,7 +708,6 @@ fn test_afterimage_eviction_and_dos_memory_bound() {
         let dst_ip = "10.0.0.1";
         let vec = ns
             .update_get_stats(
-                Some(0),
                 "00:11:22:33:44:55",
                 "aa:bb:cc:dd:ee:ff",
                 &src_ip,
@@ -737,7 +747,6 @@ fn test_afterimage_paper_mode() {
         let t = 1000.0 + (i as f64) * 0.037;
         let v = ns_const
             .update_get_stats(
-                Some(0),
                 "00:11:22:33:44:55",
                 "aa:bb:cc:dd:ee:ff",
                 "10.0.0.1",
@@ -772,7 +781,6 @@ fn test_afterimage_paper_mode() {
     // Non-TCP/UDP (ARP) zeroes all 35 HpHp features [80..115]
     let v_arp = ns_paper
         .update_get_stats(
-            Some(0),
             "00:11:22:33:44:55",
             "ff:ff:ff:ff:ff:ff",
             "10.0.0.1",
@@ -789,7 +797,6 @@ fn test_afterimage_paper_mode() {
     // TCP traffic populates HpHp and outputs actual std (~50.0 for sizes 100 and 200)
     let _ = ns_paper
         .update_get_stats(
-            Some(0),
             "00:11:22:33:44:55",
             "aa:bb:cc:dd:ee:ff",
             "10.0.0.1",
@@ -802,7 +809,6 @@ fn test_afterimage_paper_mode() {
         .unwrap();
     let v_tcp = ns_paper
         .update_get_stats(
-            Some(0),
             "00:11:22:33:44:55",
             "aa:bb:cc:dd:ee:ff",
             "10.0.0.1",
@@ -825,15 +831,13 @@ fn test_afterimage_paper_mode() {
 #[test]
 fn test_kitnet_threshold_calibration_and_custom_feature_map_grace() {
     // 1. Custom feature_map with fm_grace_period=None defaults fm_grace to 0 (not ad_grace)
-    let mut kn_custom = kitsune_rs::KitNET::new(
-        4,
-        2,
-        None,
-        10,
-        0.1,
-        0.75,
-        Some(vec![vec![0, 1], vec![2, 3]]),
-    )
+    let mut kn_custom = kitsune_rs::KitNET::from_config(kitsune_rs::KitNetConfig {
+        max_autoencoder_size: 2,
+        fm_grace_period: None,
+        ad_grace_period: 10,
+        feature_map: Some(vec![vec![0, 1], vec![2, 3]]),
+        ..kitsune_rs::KitNetConfig::new(4)
+    })
     .unwrap();
     assert_eq!(kn_custom.fm_grace_period(), 0);
     assert_eq!(kn_custom.phase(), KitNetPhase::AnomalyDetectorTraining);
@@ -1070,7 +1074,6 @@ fn test_paper_channel_limit_and_icmp_quoted_socket_isolation() {
         let dst = format!("10.0.1.{}", (i / 2) + 1);
         let v = ns
             .update_get_stats(
-                Some(0),
                 "00:11:22:33:44:55",
                 "aa:bb:cc:dd:ee:ff",
                 &src,
@@ -1254,7 +1257,6 @@ fn test_max_entries_hard_cap_and_host_limit_eviction_bound() {
             let sport = format!("{}", 20_000 + (i % 40_000));
             let v = ns
                 .update_get_stats(
-                    Some(0),
                     "00:11:22:33:44:55",
                     "aa:bb:cc:dd:ee:ff",
                     &src_ip,
@@ -1622,7 +1624,6 @@ fn test_edge_cases_small_alpha_limit_shrink_nonfinite_and_corrupted_json() {
             let src = format!("10.0.0.{}", i + 1);
             let v = ns
                 .update_get_stats(
-                    Some(0),
                     "00:11:22:33:44:55",
                     "aa:bb:cc:dd:ee:ff",
                     &src,
@@ -1663,7 +1664,6 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
     let mut ns_nf = NetStat::default();
     assert!(ns_nf
         .update_get_stats(
-            Some(0),
             "00:11:22:33:44:55",
             "aa:bb:cc:dd:ee:ff",
             "10.0.0.1",
@@ -1685,7 +1685,6 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
         let mut ns_ser = NetStat::new(Some(vec![1.0]), 16, 4).unwrap();
         ns_ser
             .update_get_stats(
-                Some(0),
                 "00:11:22:33:44:55",
                 "aa:bb:cc:dd:ee:ff",
                 "10.0.0.1",
@@ -1697,23 +1696,51 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
             )
             .unwrap();
         let valid_json = ns_ser.to_json().unwrap();
-        let corrupted_inline = valid_json.replace("\"inline_len\":1", "\"inline_len\":9");
-        assert!(NetStat::from_json(&corrupted_inline).is_err());
-        assert!(serde_json::from_str::<NetStat>(&corrupted_inline).is_err());
-        let corrupted_count = valid_json.replace("\"total_entries\":1", "\"total_entries\":99");
-        assert!(NetStat::from_json(&corrupted_count).is_err());
-        assert!(serde_json::from_str::<NetStat>(&corrupted_count).is_err());
+        let ns_json_val: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
+        // Derived IncStatDB index/counter fields and NetStat::evict_on_full are omitted from JSON
+        assert!(ns_json_val.get("evict_on_full").is_none());
+        for derived in [
+            "by_key",
+            "free_stats",
+            "free_covs",
+            "total_entries",
+            "live_covs",
+        ] {
+            assert!(ns_json_val["ht_mi"].get(derived).is_none());
+        }
+        // Backwards compatibility: legacy snapshots with extra derived fields still load cleanly
+        let mut legacy_ns = ns_json_val.clone();
+        legacy_ns["evict_on_full"] = serde_json::json!(false);
+        legacy_ns["ht_mi"]["total_entries"] = serde_json::json!(99);
+        legacy_ns["ht_mi"]["by_key"] = serde_json::json!({});
+        legacy_ns["ht_mi"]["free_stats"] = serde_json::json!([]);
+        let restored_legacy = NetStat::from_json(&legacy_ns.to_string()).unwrap();
+        assert_eq!(restored_legacy.total_entries(), ns_ser.total_entries());
+
+        // Duplicate (id, lambda) entries in stats must be rejected during index rebuild
+        let mut dup_stat = ns_json_val.clone();
+        let first_stat = dup_stat["ht_mi"]["stats"][0].clone();
+        dup_stat["ht_mi"]["stats"]
+            .as_array_mut()
+            .unwrap()
+            .push(first_stat);
+        assert!(NetStat::from_json(&dup_stat.to_string()).is_err());
+        assert!(serde_json::from_str::<NetStat>(&dup_stat.to_string()).is_err());
+
+        // Non-positive stat lambda must be rejected
+        let mut bad_lam = ns_json_val.clone();
+        bad_lam["ht_mi"]["stats"][0]["lambda"] = serde_json::json!(0.0);
+        assert!(NetStat::from_json(&bad_lam.to_string()).is_err());
+        assert!(serde_json::from_str::<NetStat>(&bad_lam.to_string()).is_err());
 
         // Corrupted trained KitNET with null norm_min must be rejected
-        let mut kn = KitNET::new(
-            4,
-            2,
-            Some(0),
-            5,
-            0.1,
-            0.75,
-            Some(vec![vec![0, 1], vec![2, 3]]),
-        )
+        let mut kn = KitNET::from_config(kitsune_rs::KitNetConfig {
+            max_autoencoder_size: 2,
+            fm_grace_period: Some(0),
+            ad_grace_period: 5,
+            feature_map: Some(vec![vec![0, 1], vec![2, 3]]),
+            ..kitsune_rs::KitNetConfig::new(4)
+        })
         .unwrap();
         for i in 0..6 {
             kn.process(&[i as f64, 1.0, 2.0, 3.0]).unwrap();
@@ -1728,7 +1755,13 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
         assert!(serde_json::from_str::<KitNET>(&val.to_string()).is_err());
 
         // Corrupted CorClust with negative c_rs (or missing fm before feature mapping) must be rejected
-        let mut kn_fm = KitNET::new(4, 2, Some(5), 5, 0.1, 0.75, None).unwrap();
+        let mut kn_fm = KitNET::from_config(kitsune_rs::KitNetConfig {
+            max_autoencoder_size: 2,
+            fm_grace_period: Some(5),
+            ad_grace_period: 5,
+            ..kitsune_rs::KitNetConfig::new(4)
+        })
+        .unwrap();
         kn_fm.process(&[1.0, 2.0, 3.0, 4.0]).unwrap();
         let kn_fm_json = kn_fm.to_json().unwrap();
         let mut kn_bad_crs: serde_json::Value = serde_json::from_str(&kn_fm_json).unwrap();
@@ -1765,21 +1798,11 @@ NaN\t60\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t10.0.0.1\t10.0.0.2\t12345\t443\t\
         da_val.as_object_mut().unwrap().remove("rng");
         assert!(serde_json::from_str::<DenoisingAutoencoder>(&da_val.to_string()).is_err());
 
-        // Corrupted NetStat: sub-table mode mismatch, duplicate free_stats, asymmetric cov back-ref
+        // Corrupted NetStat: sub-table mode mismatch, asymmetric cov back-ref
         let mut ns_val: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
         ns_val["ht_mi"]["mode"] = serde_json::json!("Paper");
         assert!(NetStat::from_json(&ns_val.to_string()).is_err());
         assert!(serde_json::from_str::<NetStat>(&ns_val.to_string()).is_err());
-
-        let mut ns_dup_free: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
-        ns_dup_free["ht_mi"]["stats"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::Value::Null);
-        let null_idx = ns_dup_free["ht_mi"]["stats"].as_array().unwrap().len() - 1;
-        ns_dup_free["ht_mi"]["free_stats"] = serde_json::json!([null_idx, null_idx]);
-        assert!(NetStat::from_json(&ns_dup_free.to_string()).is_err());
-        assert!(serde_json::from_str::<NetStat>(&ns_dup_free.to_string()).is_err());
 
         let mut ns_asym_cov: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
         ns_asym_cov["ht_h"]["stats"][0]["covs"] = serde_json::json!([]);

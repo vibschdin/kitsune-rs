@@ -34,7 +34,6 @@ pub struct NetStat {
     max_entries: Option<usize>,
     cleanup_interval: Option<usize>,
     cutoff_weight: f64,
-    evict_on_full: bool,
     packets_seen: usize,
     ht_jit: IncStatDB,
     ht_mi: IncStatDB,
@@ -110,7 +109,6 @@ impl NetStat {
             max_entries: None,
             cleanup_interval: None,
             cutoff_weight: 1e-3,
-            evict_on_full: false,
             packets_seen: 0,
             ht_jit: IncStatDB::new_unchecked(jit_limit, None),
             ht_mi: IncStatDB::new_unchecked(mac_host_limit, None),
@@ -307,7 +305,6 @@ impl NetStat {
         }
         self.cleanup_interval = cleanup_interval;
         self.cutoff_weight = cutoff_weight;
-        self.evict_on_full = evict_on_full;
 
         let cw = if evict_on_full || cleanup_interval.is_some() {
             Some(cutoff_weight)
@@ -365,30 +362,12 @@ impl NetStat {
         self.mode.features_per_lambda() * self.lambdas.len()
     }
 
-    /// Configured host table capacity.
-    #[inline]
-    pub fn host_limit(&self) -> usize {
-        self.host_limit
-    }
-
     /// Active capacity of the Host-to-Host (`HH`) table (`host_limit` in `Compat`,
     /// `host_limit.saturating_mul(host_limit)` in `Paper`, or the configured budget when
     /// `max_entries` is active).
     #[inline]
     pub fn channel_limit(&self) -> usize {
         self.ht_h.limit()
-    }
-
-    /// Configured session table capacity.
-    #[inline]
-    pub fn session_limit(&self) -> usize {
-        self.session_limit
-    }
-
-    /// Configured MAC-IP table capacity.
-    #[inline]
-    pub fn mac_host_limit(&self) -> usize {
-        self.mac_host_limit
     }
 
     /// Updates channel statistics from a decoded [`PacketRecord`](crate::parser::PacketRecord)
@@ -402,7 +381,6 @@ impl NetStat {
         out: &mut [f64],
     ) -> Result<()> {
         self.update_get_stats_inner(
-            rec.ip_type,
             &rec.src_mac,
             &rec.dst_mac,
             &rec.src_ip,
@@ -423,7 +401,6 @@ impl NetStat {
     #[allow(clippy::too_many_arguments)]
     pub fn update_get_stats_into(
         &mut self,
-        ip_type: Option<u8>,
         src_mac: &str,
         dst_mac: &str,
         src_ip: &str,
@@ -435,7 +412,6 @@ impl NetStat {
         out: &mut [f64],
     ) -> Result<()> {
         self.update_get_stats_inner(
-            ip_type,
             src_mac,
             dst_mac,
             src_ip,
@@ -452,7 +428,6 @@ impl NetStat {
     #[allow(clippy::too_many_arguments)]
     fn update_get_stats_inner(
         &mut self,
-        _ip_type: Option<u8>,
         src_mac: &str,
         dst_mac: &str,
         src_ip: &str,
@@ -704,7 +679,6 @@ impl NetStat {
     #[allow(clippy::too_many_arguments)]
     pub fn update_get_stats(
         &mut self,
-        ip_type: Option<u8>,
         src_mac: &str,
         dst_mac: &str,
         src_ip: &str,
@@ -716,7 +690,6 @@ impl NetStat {
     ) -> Result<Vec<f64>> {
         let mut out = vec![0.0; self.num_features()];
         self.update_get_stats_into(
-            ip_type,
             src_mac,
             dst_mac,
             src_ip,
@@ -860,8 +833,6 @@ impl<'de> serde::Deserialize<'de> for NetStat {
             #[serde(default = "default_cutoff_weight")]
             cutoff_weight: f64,
             #[serde(default)]
-            evict_on_full: bool,
-            #[serde(default)]
             packets_seen: usize,
             ht_jit: IncStatDB,
             ht_mi: IncStatDB,
@@ -881,7 +852,6 @@ impl<'de> serde::Deserialize<'de> for NetStat {
             max_entries: raw.max_entries,
             cleanup_interval: raw.cleanup_interval,
             cutoff_weight: raw.cutoff_weight,
-            evict_on_full: raw.evict_on_full,
             packets_seen: raw.packets_seen,
             ht_jit: raw.ht_jit,
             ht_mi: raw.ht_mi,

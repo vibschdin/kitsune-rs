@@ -513,7 +513,6 @@ mod tests {
             let sport = format!("{}", 10_000 + i);
             let _ = ns
                 .update_get_stats(
-                    Some(0),
                     "00:11:22:33:44:55",
                     "aa:bb:cc:dd:ee:ff",
                     &src_ip,

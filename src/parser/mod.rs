@@ -411,13 +411,6 @@ impl<R: Read> FeatureExtractor<BufReader<R>> {
         let source = PacketSource::with_format(buf_reader, format)?;
         Ok(Self::from_source(source, limit, nstat))
     }
-
-    /// Creates a `FeatureExtractor` from an arbitrary [`Read`] stream, auto-detecting format from magic bytes.
-    pub fn from_reader_auto(reader: R, limit: Option<usize>, nstat: NetStat) -> Result<Self> {
-        let buf_reader = BufReader::with_capacity(128 * 1024, reader);
-        let source = PacketSource::from_buf_read_auto(buf_reader, None)?;
-        Ok(Self::from_source(source, limit, nstat))
-    }
 }
 
 impl<R: BufRead> FeatureExtractor<R> {

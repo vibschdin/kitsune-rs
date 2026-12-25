@@ -984,7 +984,6 @@ impl PyNetStat {
         let vec = self
             .inner
             .update_get_stats(
-                None,
                 src_mac,
                 dst_mac,
                 src_ip,

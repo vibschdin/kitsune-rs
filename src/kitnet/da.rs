@@ -180,6 +180,11 @@ impl DenoisingAutoencoder {
         }
 
         let rng = (params.corruption_level > 0.0).then_some(rng);
+        let buf_tilde = if params.corruption_level > 0.0 {
+            vec![0.0; n_vis]
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             params,
@@ -191,7 +196,7 @@ impl DenoisingAutoencoder {
             hbias: vec![0.0; n_hid],
             vbias: vec![0.0; n_vis],
             buf_x: vec![0.0; n_vis],
-            buf_tilde: vec![0.0; n_vis],
+            buf_tilde,
             buf_y: vec![0.0; n_hid],
             buf_lh2: vec![0.0; n_vis],
             buf_lh1: vec![0.0; n_hid],
@@ -220,12 +225,6 @@ impl DenoisingAutoencoder {
     #[inline]
     pub fn in_grace(&self) -> bool {
         self.n_trained < self.params.grace_period
-    }
-
-    /// Flattened `(n_visible, n_hidden)` weight matrix.
-    #[inline]
-    pub fn weights(&self) -> &[f64] {
-        &self.w
     }
 
     #[cfg(feature = "serde")]
@@ -286,8 +285,10 @@ impl DenoisingAutoencoder {
         let n_hid = self.params.n_hidden;
         if self.buf_x.len() != n_vis {
             self.buf_x.resize(n_vis, 0.0);
-            self.buf_tilde.resize(n_vis, 0.0);
             self.buf_lh2.resize(n_vis, 0.0);
+        }
+        if self.params.corruption_level > 0.0 && self.buf_tilde.len() != n_vis {
+            self.buf_tilde.resize(n_vis, 0.0);
         }
         if self.buf_y.len() != n_hid {
             self.buf_y.resize(n_hid, 0.0);
@@ -330,15 +331,17 @@ impl DenoisingAutoencoder {
                     .rng
                     .get_or_insert_with(|| Mt19937::new(self.params.seed));
                 self.buf_tilde[i] = rng.bernoulli(1.0 - corrupt) * xn;
-            } else {
-                self.buf_tilde[i] = xn;
             }
         }
 
         // 2. Encode: y = sigmoid(tilde_x * W + hbias)
+        let tilde: &[f64] = if corrupt > 0.0 {
+            &self.buf_tilde
+        } else {
+            &self.buf_x
+        };
         self.buf_y.copy_from_slice(&self.hbias);
-        for i in 0..n_vis {
-            let tx = self.buf_tilde[i];
+        for (i, &tx) in tilde.iter().enumerate() {
             let w_row = &self.w[i * n_hid..(i + 1) * n_hid];
             for j in 0..n_hid {
                 self.buf_y[j] += tx * w_row[j];
@@ -378,8 +381,12 @@ impl DenoisingAutoencoder {
 
         // 5. Parameter update: W += lr * (outer(tilde_x, L_h1) + outer(L_h2, y))
         let lr = self.params.lr;
-        for i in 0..n_vis {
-            let tx = self.buf_tilde[i];
+        let tilde: &[f64] = if corrupt > 0.0 {
+            &self.buf_tilde
+        } else {
+            &self.buf_x
+        };
+        for (i, &tx) in tilde.iter().enumerate() {
             let lh2 = self.buf_lh2[i];
             let w_row = &mut self.w[i * n_hid..(i + 1) * n_hid];
             for j in 0..n_hid {

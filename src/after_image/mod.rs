@@ -88,8 +88,6 @@ pub(crate) struct IncStat {
     cur_mean: f64,
     #[cfg_attr(feature = "serde", serde(skip, default = "default_nan"))]
     cur_var: f64,
-    #[cfg_attr(feature = "serde", serde(skip, default = "default_nan"))]
-    cur_std: f64,
     /// Arena indices into `IncStatDB::covs` referencing covariance trackers linked to this stream.
     pub(crate) covs: Vec<usize>,
 }
@@ -108,7 +106,6 @@ impl IncStat {
             last_timestamp: init_time,
             cur_mean: f64::NAN,
             cur_var: f64::NAN,
-            cur_std: f64::NAN,
             covs: Vec::new(),
         }
     }
@@ -130,7 +127,6 @@ impl IncStat {
             {
                 self.cur_mean = f64::NAN;
                 self.cur_var = f64::NAN;
-                self.cur_std = f64::NAN;
             }
             factor
         } else {
@@ -153,7 +149,6 @@ impl IncStat {
         self.w += 1.0;
         self.cur_mean = f64::NAN;
         self.cur_var = f64::NAN;
-        self.cur_std = f64::NAN;
         v
     }
 
@@ -185,13 +180,10 @@ impl IncStat {
         self.cur_var
     }
 
-    /// Current damped standard deviation `sqrt(var)` (lazily cached).
+    /// Current damped standard deviation `sqrt(var)`.
     #[inline]
     pub fn std(&mut self) -> f64 {
-        if self.cur_std.is_nan() {
-            self.cur_std = self.var().sqrt();
-        }
-        self.cur_std
+        self.var().sqrt()
     }
 
     /// Current damped variance `|CF2 / w - μ²|` with floating-point cancellation guard.
@@ -323,11 +315,9 @@ const INLINE_LAMBDAS: usize = 5;
 /// Stores up to 5 decay windows (the standard Kitsune configuration) inline without
 /// extra heap allocations, eliminating 5× repeated string hashing per packet.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct LambdaSlots {
     inline: [(u64, usize); INLINE_LAMBDAS],
     inline_len: u8,
-    #[cfg_attr(feature = "serde", serde(default))]
     extra: Vec<(u64, usize)>,
 }
 
@@ -439,12 +429,17 @@ pub struct IncStatDB {
     mode: AfterImageMode,
     cutoff_weight: Option<f64>,
     evict_on_full: bool,
+    #[cfg_attr(feature = "serde", serde(skip))]
     total_entries: usize,
+    #[cfg_attr(feature = "serde", serde(skip))]
     live_covs: usize,
+    #[cfg_attr(feature = "serde", serde(skip))]
     by_key: FxHashMap<Box<str>, LambdaSlots>,
     stats: Vec<Option<IncStat>>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     free_stats: Vec<usize>,
     covs: Vec<Option<IncStatCov>>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     free_covs: Vec<usize>,
     #[cfg_attr(feature = "serde", serde(skip))]
     cov_map: FxHashMap<(usize, usize), usize>,
@@ -504,13 +499,6 @@ impl IncStatDB {
     #[inline]
     pub fn set_mode(&mut self, mode: AfterImageMode) {
         self.mode = mode;
-    }
-
-    /// Builder-style helper to set [`AfterImageMode`].
-    #[inline]
-    pub fn with_mode(mut self, mode: AfterImageMode) -> Self {
-        self.mode = mode;
-        self
     }
 
     /// Configures automatic eviction when the table reaches `limit`:
@@ -909,76 +897,6 @@ impl IncStatDB {
             }
         }
 
-        let live_stats_count = self.stats.iter().filter(|s| s.is_some()).count();
-        if live_stats_count != self.total_entries {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "IncStatDB deserialized total_entries={} does not match live stats count {live_stats_count}",
-                self.total_entries
-            )));
-        }
-        let live_covs_count = self.covs.iter().filter(|c| c.is_some()).count();
-        if live_covs_count != self.live_covs {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "IncStatDB deserialized live_covs={} does not match live covs count {live_covs_count}",
-                self.live_covs
-            )));
-        }
-
-        let mut seen_free_stats = vec![false; self.stats.len()];
-        for &idx in &self.free_stats {
-            if idx >= self.stats.len() || self.stats[idx].is_some() || seen_free_stats[idx] {
-                return Err(KitsuneError::InvalidParameter(format!(
-                    "IncStatDB deserialized free_stats contains invalid, live, or duplicate index {idx}"
-                )));
-            }
-            seen_free_stats[idx] = true;
-        }
-        let mut seen_free_covs = vec![false; self.covs.len()];
-        for &idx in &self.free_covs {
-            if idx >= self.covs.len() || self.covs[idx].is_some() || seen_free_covs[idx] {
-                return Err(KitsuneError::InvalidParameter(format!(
-                    "IncStatDB deserialized free_covs contains invalid, live, or duplicate index {idx}"
-                )));
-            }
-            seen_free_covs[idx] = true;
-        }
-
-        let mut indexed_stats = 0usize;
-        let mut seen_indexed = vec![false; self.stats.len()];
-        for (key, slots) in &self.by_key {
-            let inline_len = slots.inline_len as usize;
-            if inline_len > INLINE_LAMBDAS {
-                return Err(KitsuneError::InvalidParameter(format!(
-                    "IncStatDB deserialized inline_len={inline_len} exceeds capacity {INLINE_LAMBDAS}"
-                )));
-            }
-            for &(bits, idx) in slots.inline[..inline_len].iter().chain(slots.extra.iter()) {
-                let Some(Some(stat)) = self.stats.get(idx) else {
-                    return Err(KitsuneError::InvalidParameter(format!(
-                        "IncStatDB deserialized by_key['{key}'] points to missing stat slot {idx}"
-                    )));
-                };
-                if seen_indexed[idx] {
-                    return Err(KitsuneError::InvalidParameter(format!(
-                        "IncStatDB deserialized by_key contains duplicate reference to stat slot {idx}"
-                    )));
-                }
-                if stat.lambda.to_bits() != bits || stat.id.as_ref() != key.as_ref() {
-                    return Err(KitsuneError::InvalidParameter(format!(
-                        "IncStatDB deserialized by_key['{key}'] metadata mismatch at slot {idx}"
-                    )));
-                }
-                seen_indexed[idx] = true;
-                indexed_stats += 1;
-            }
-        }
-        if indexed_stats != self.total_entries {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "IncStatDB deserialized by_key entry count {indexed_stats} does not match total_entries={}",
-                self.total_entries
-            )));
-        }
-
         for (idx, slot) in self.stats.iter().enumerate() {
             if let Some(stat) = slot {
                 if !stat.lambda.is_finite() || stat.lambda <= 0.0 {
@@ -1082,23 +1000,6 @@ impl IncStatDB {
         self.stat_mut(idx1).covs.push(cov_idx);
         self.stat_mut(idx2).covs.push(cov_idx);
         cov_idx
-    }
-
-    /// Registers 2D covariance tracking between `id1` and `id2` under `lambda` and returns the cov arena index.
-    #[inline]
-    pub(crate) fn register_cov(
-        &mut self,
-        id1: &str,
-        id2: &str,
-        lambda: f64,
-        init_time: f64,
-        is_type_diff: bool,
-    ) -> Result<usize> {
-        let lambda = self.resolve_lambda(lambda);
-        let idx1 = self.register_with_protected(id1, lambda, init_time, is_type_diff, None)?;
-        let idx2 =
-            self.register_with_protected(id2, lambda, init_time, is_type_diff, Some(idx1))?;
-        Ok(self.get_or_create_cov_for_indices(idx1, idx2, init_time))
     }
 
     #[inline]
@@ -1266,11 +1167,10 @@ impl IncStatDB {
             let s2 = self.cov_stats2(cov_idx);
             return Ok([s1[0], s1[1], s1[2], s2[0], s2[1], s2[2], s2[3]]);
         }
-        let s1 = self.update_get_1d_stats(id1, t1, v1, lam, false)?;
-        let cov_idx = self.register_cov(id1, id2, lam, t1, false)?;
-        let idx1 = self
-            .lookup_index(id1, lam)
-            .expect("registered stream must exist");
+        let idx1 = self.update_indexed(id1, t1, v1, lam, false)?;
+        let s1 = self.pull_1d_stats(idx1);
+        let idx2 = self.register_with_protected(id2, lam, t1, false, Some(idx1))?;
+        let cov_idx = self.get_or_create_cov_for_indices(idx1, idx2, t1);
         self.update_cov_by_index(cov_idx, idx1, v1, t1);
         let s2 = self.cov_stats2(cov_idx);
         Ok([s1[0], s1[1], s1[2], s2[0], s2[1], s2[2], s2[3]])
@@ -1465,31 +1365,51 @@ impl<'de> serde::Deserialize<'de> for IncStatDB {
             cutoff_weight: Option<f64>,
             #[serde(default)]
             evict_on_full: bool,
-            total_entries: usize,
-            #[serde(default)]
-            live_covs: usize,
-            by_key: FxHashMap<Box<str>, LambdaSlots>,
             stats: Vec<Option<IncStat>>,
-            #[serde(default)]
-            free_stats: Vec<usize>,
             covs: Vec<Option<IncStatCov>>,
-            #[serde(default)]
-            free_covs: Vec<usize>,
         }
         let raw = RawIncStatDB::deserialize(deserializer)?;
+        let mut by_key: FxHashMap<Box<str>, LambdaSlots> = FxHashMap::default();
+        let mut free_stats = Vec::new();
+        let mut total_entries = 0usize;
+        for (idx, slot) in raw.stats.iter().enumerate() {
+            if let Some(stat) = slot {
+                let bits = stat.lambda.to_bits();
+                let slots = by_key.entry(stat.id.clone()).or_default();
+                if slots.get(bits).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "IncStatDB deserialized duplicate entry for key '{}' and lambda {}",
+                        stat.id, stat.lambda
+                    )));
+                }
+                slots.insert(bits, idx);
+                total_entries += 1;
+            } else {
+                free_stats.push(idx);
+            }
+        }
+        let mut free_covs = Vec::new();
+        let mut live_covs = 0usize;
+        for (ci, slot) in raw.covs.iter().enumerate() {
+            if slot.is_some() {
+                live_covs += 1;
+            } else {
+                free_covs.push(ci);
+            }
+        }
         let db = Self {
             limit: raw.limit,
             default_lambda: raw.default_lambda,
             mode: raw.mode,
             cutoff_weight: raw.cutoff_weight,
             evict_on_full: raw.evict_on_full,
-            total_entries: raw.total_entries,
-            live_covs: raw.live_covs,
-            by_key: raw.by_key,
+            total_entries,
+            live_covs,
+            by_key,
             stats: raw.stats,
-            free_stats: raw.free_stats,
+            free_stats,
             covs: raw.covs,
-            free_covs: raw.free_covs,
+            free_covs,
             cov_map: FxHashMap::default(),
             cov_map_hydrated: false,
             evict_cursor: 0,
