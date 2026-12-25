@@ -110,7 +110,7 @@ impl PacketRecord {
 /// Small stack-buffered prefix reader used when auto-detecting text/TSV streams
 /// without requiring a single `fill_buf()` call to return all probe bytes.
 struct PrefixedBufReader<R> {
-    prefix: [u8; 16],
+    prefix: [u8; 24],
     prefix_pos: usize,
     prefix_len: usize,
     inner: R,
@@ -119,8 +119,8 @@ struct PrefixedBufReader<R> {
 impl<R> PrefixedBufReader<R> {
     #[inline]
     fn new(inner: R, bytes: &[u8]) -> Self {
-        debug_assert!(bytes.len() <= 16);
-        let mut prefix = [0u8; 16];
+        debug_assert!(bytes.len() <= 24);
+        let mut prefix = [0u8; 24];
         prefix[..bytes.len()].copy_from_slice(bytes);
         Self {
             prefix,
@@ -286,8 +286,9 @@ impl<R: BufRead> PacketSource<R> {
     /// Auto-detects [`CaptureFormat`] by reading the leading magic/header bytes of `reader`
     /// (resilient to short reads on pipes/streams, falling back to `path` extension for `.tsv`).
     fn from_buf_read_auto(mut reader: R, path: Option<&Path>) -> Result<Self> {
+        const UTF8_BOM: &[u8; 3] = b"\xef\xbb\xbf";
         const TSV_PREFIX: &[u8; 16] = b"frame.time_epoch";
-        let mut probe = [0u8; 16];
+        let mut probe = [0u8; 24];
         let mut n = 0usize;
         read_probe_up_to(&mut reader, &mut probe, &mut n, 4)?;
 
@@ -320,9 +321,17 @@ impl<R: BufRead> PacketSource<R> {
             .map(|s| s.to_ascii_lowercase());
 
         let is_tsv = matches!(ext.as_deref(), Some("tsv")) || {
-            if n == 4 && probe[..4] == TSV_PREFIX[..4] {
-                read_probe_up_to(&mut reader, &mut probe, &mut n, TSV_PREFIX.len())?;
-                n == TSV_PREFIX.len() && &probe[..TSV_PREFIX.len()] == TSV_PREFIX
+            let bom_len = if n >= 3 && &probe[..3] == UTF8_BOM {
+                3
+            } else {
+                0
+            };
+            let target = bom_len + TSV_PREFIX.len();
+            let prefix_matches = n > bom_len
+                && probe[bom_len..n] == TSV_PREFIX[..(n - bom_len).min(TSV_PREFIX.len())];
+            if prefix_matches {
+                read_probe_up_to(&mut reader, &mut probe, &mut n, target)?;
+                n >= target && &probe[bom_len..target] == TSV_PREFIX
             } else {
                 false
             }
@@ -477,6 +486,19 @@ impl<R: BufRead> FeatureExtractor<R> {
     #[inline]
     pub fn set_max_entries(&mut self, max_entries: Option<usize>) -> Result<()> {
         self.nstat.set_max_entries(max_entries)
+    }
+
+    /// Configures periodic decayed-record cleanup and on-full eviction across all underlying
+    /// AfterImage tables.
+    #[inline]
+    pub fn set_eviction(
+        &mut self,
+        cleanup_interval: Option<usize>,
+        cutoff_weight: f64,
+        evict_on_full: bool,
+    ) -> Result<()> {
+        self.nstat
+            .set_eviction(cleanup_interval, cutoff_weight, evict_on_full)
     }
 
     /// Decays all tracked AfterImage stream tables to `cur_time` and removes records with

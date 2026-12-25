@@ -93,6 +93,11 @@ fn parse_limit(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
     if any.is_none() {
         return Ok(None);
     }
+    if any.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(PyValueError::new_err(
+            "limit must be a non-negative integer, float('inf'), or None",
+        ));
+    }
     if let Ok(i) = any.extract::<i128>() {
         if i < 0 {
             return Err(PyValueError::new_err(
@@ -975,6 +980,19 @@ impl PyNetStat {
         self.inner.set_max_entries(max_entries).map_err(to_py_err)
     }
 
+    /// Configures periodic decayed-record cleanup and on-full eviction across all sub-tables.
+    #[pyo3(signature = (cleanup_interval = None, cutoff_weight = 1e-3, evict_on_full = false))]
+    fn set_eviction(
+        &mut self,
+        cleanup_interval: Option<usize>,
+        cutoff_weight: f64,
+        evict_on_full: bool,
+    ) -> PyResult<()> {
+        self.inner
+            .set_eviction(cleanup_interval, cutoff_weight, evict_on_full)
+            .map_err(to_py_err)
+    }
+
     /// Decays all tables to `cur_time` and removes entries with `weight <= cutoff_weight`.
     fn clean_old_records(&mut self, cutoff_weight: f64, cur_time: f64) -> usize {
         self.inner.clean_old_records(cutoff_weight, cur_time)
@@ -1200,6 +1218,22 @@ impl PyFeatureExtractor {
     fn set_max_entries(&mut self, py: Python<'_>, max_entries: Option<usize>) -> PyResult<()> {
         self.with_fe_mut(py, |fe| fe.set_max_entries(max_entries))?
             .map_err(to_py_err)
+    }
+
+    /// Configures periodic decayed-record cleanup and on-full eviction across all underlying
+    /// AfterImage tables.
+    #[pyo3(signature = (cleanup_interval = None, cutoff_weight = 1e-3, evict_on_full = false))]
+    fn set_eviction(
+        &mut self,
+        py: Python<'_>,
+        cleanup_interval: Option<usize>,
+        cutoff_weight: f64,
+        evict_on_full: bool,
+    ) -> PyResult<()> {
+        self.with_fe_mut(py, |fe| {
+            fe.set_eviction(cleanup_interval, cutoff_weight, evict_on_full)
+        })?
+        .map_err(to_py_err)
     }
 
     /// Decays all tracked AfterImage stream tables to `cur_time` and removes records with
@@ -1428,24 +1462,89 @@ impl PyKitsune {
         Ok(Self { inner })
     }
 
-    /// Opens a packet source using a warm-restart state snapshot file (`KitNET` + `NetStat`).
+    /// Opens a packet source using a warm-restart JSON snapshot string (`KitNET` + `NetStat`).
     #[cfg(feature = "serde")]
     #[staticmethod]
-    #[pyo3(signature = (file_path, state_path, *, limit = None, format = None))]
-    fn from_state(
+    #[pyo3(signature = (
+        file_path,
+        state_json,
+        *,
+        limit = None,
+        format = None,
+        max_entries = None,
+        cleanup_interval = None,
+        cutoff_weight = None,
+        evict_on_full = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_state_json(
         file_path: std::path::PathBuf,
-        state_path: std::path::PathBuf,
+        state_json: &str,
         limit: Option<&Bound<'_, PyAny>>,
         format: Option<&str>,
+        max_entries: Option<usize>,
+        cleanup_interval: Option<usize>,
+        cutoff_weight: Option<f64>,
+        evict_on_full: Option<bool>,
     ) -> PyResult<Self> {
         let lim = parse_limit(limit)?;
-        let json = read_text_file(&state_path)?;
-        let snap = KitsuneSnapshot::from_json(&json).map_err(to_py_err)?;
+        let mut snap = KitsuneSnapshot::from_json(state_json).map_err(to_py_err)?;
+        if let Some(budget) = max_entries {
+            snap.net_stat
+                .set_max_entries(Some(budget))
+                .map_err(to_py_err)?;
+        }
+        if cleanup_interval.is_some() || cutoff_weight.is_some() || evict_on_full.is_some() {
+            let eff_cleanup = cleanup_interval.or_else(|| snap.net_stat.cleanup_interval());
+            let eff_cutoff = cutoff_weight.unwrap_or_else(|| snap.net_stat.cutoff_weight());
+            let eff_evict = evict_on_full.unwrap_or_else(|| snap.net_stat.evict_on_full());
+            snap.net_stat
+                .set_eviction(eff_cleanup, eff_cutoff, eff_evict)
+                .map_err(to_py_err)?;
+        }
         let source = open_packet_source(&file_path, format).map_err(to_py_err)?;
         let fe = FeatureExtractor::from_source(source, lim, snap.net_stat);
         let inner =
             Kitsune::from_feature_extractor_with_model(fe, snap.kitnet).map_err(to_py_err)?;
         Ok(Self { inner })
+    }
+
+    /// Opens a packet source using a warm-restart state snapshot file (`KitNET` + `NetStat`).
+    #[cfg(feature = "serde")]
+    #[staticmethod]
+    #[pyo3(signature = (
+        file_path,
+        state_path,
+        *,
+        limit = None,
+        format = None,
+        max_entries = None,
+        cleanup_interval = None,
+        cutoff_weight = None,
+        evict_on_full = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_state(
+        file_path: std::path::PathBuf,
+        state_path: std::path::PathBuf,
+        limit: Option<&Bound<'_, PyAny>>,
+        format: Option<&str>,
+        max_entries: Option<usize>,
+        cleanup_interval: Option<usize>,
+        cutoff_weight: Option<f64>,
+        evict_on_full: Option<bool>,
+    ) -> PyResult<Self> {
+        let json = read_text_file(&state_path)?;
+        Self::from_state_json(
+            file_path,
+            &json,
+            limit,
+            format,
+            max_entries,
+            cleanup_interval,
+            cutoff_weight,
+            evict_on_full,
+        )
     }
 
     /// Closes the underlying capture file handle immediately while keeping the trained model accessible.
@@ -1641,6 +1740,20 @@ impl PyKitsune {
     /// Sets or clears a hard global entry cap (`>= 7`) across all underlying AfterImage tables.
     fn set_max_entries(&mut self, max_entries: Option<usize>) -> PyResult<()> {
         self.inner.set_max_entries(max_entries).map_err(to_py_err)
+    }
+
+    /// Configures periodic decayed-record cleanup and on-full eviction across all underlying
+    /// AfterImage tables.
+    #[pyo3(signature = (cleanup_interval = None, cutoff_weight = 1e-3, evict_on_full = false))]
+    fn set_eviction(
+        &mut self,
+        cleanup_interval: Option<usize>,
+        cutoff_weight: f64,
+        evict_on_full: bool,
+    ) -> PyResult<()> {
+        self.inner
+            .set_eviction(cleanup_interval, cutoff_weight, evict_on_full)
+            .map_err(to_py_err)
     }
 
     /// Decays all tracked AfterImage stream tables to `cur_time` and removes records with

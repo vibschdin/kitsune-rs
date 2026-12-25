@@ -238,19 +238,19 @@ impl NetStat {
         self.max_entries
     }
 
-    #[cfg(all(feature = "cli", feature = "serde"))]
+    #[cfg(all(any(feature = "cli", feature = "python"), feature = "serde"))]
     #[inline]
     pub(crate) fn cleanup_interval(&self) -> Option<usize> {
         self.cleanup_interval
     }
 
-    #[cfg(all(feature = "cli", feature = "serde"))]
+    #[cfg(all(any(feature = "cli", feature = "python"), feature = "serde"))]
     #[inline]
     pub(crate) fn cutoff_weight(&self) -> f64 {
         self.cutoff_weight
     }
 
-    #[cfg(all(feature = "cli", feature = "serde"))]
+    #[cfg(all(any(feature = "cli", feature = "python"), feature = "serde"))]
     #[inline]
     pub(crate) fn evict_on_full(&self) -> bool {
         self.ht_h.evict_on_full()

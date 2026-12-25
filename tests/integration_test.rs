@@ -2278,3 +2278,142 @@ fn test_kitnet_huge_m_overflow_guards_and_cli_load_state_overrides() {
         let _ = std::fs::remove_file(&state_path);
     }
 }
+
+#[test]
+fn test_paper_cov_cor_clust_overflow_json_and_utf8_bom_tsv() {
+    use std::io::{self, BufReader, Read};
+
+    // 1. Both Compat and Paper NetStat stay finite under extreme bidirectional values + decay,
+    //    do not poison accumulators with NaN, and roundtrip cleanly through JSON.
+    for mode in [AfterImageMode::Compat, AfterImageMode::Paper] {
+        let mut ns = NetStat::default().with_mode(mode);
+        let seq = [
+            ("10.0.0.1", "80", "10.0.0.2", "443", 1e200, 1.0),
+            ("10.0.0.2", "443", "10.0.0.1", "80", 1e200, 1.1),
+            ("10.0.0.1", "80", "10.0.0.2", "443", 2e200, 1.2),
+            ("10.0.0.2", "443", "10.0.0.1", "80", 2e200, 1.3),
+            ("10.0.0.1", "80", "10.0.0.2", "443", 100.0, 1000.0),
+            ("10.0.0.2", "443", "10.0.0.1", "80", 150.0, 1000.1),
+        ];
+        for (sip, sp, dip, dp, size, ts) in seq {
+            let v = ns
+                .update_get_stats(
+                    "00:11:22:33:44:55",
+                    "aa:bb:cc:dd:ee:ff",
+                    sip,
+                    sp,
+                    dip,
+                    dp,
+                    size,
+                    ts,
+                )
+                .unwrap();
+            assert!(
+                v.iter().all(|x| x.is_finite()),
+                "mode={mode:?} t={ts} emitted non-finite features"
+            );
+        }
+        #[cfg(feature = "serde")]
+        {
+            let json = ns.to_json().unwrap();
+            let mut restored = NetStat::from_json(&json).unwrap();
+            let v = restored
+                .update_get_stats(
+                    "00:11:22:33:44:55",
+                    "aa:bb:cc:dd:ee:ff",
+                    "10.0.0.1",
+                    "80",
+                    "10.0.0.2",
+                    "443",
+                    200.0,
+                    1000.2,
+                )
+                .unwrap();
+            assert!(v.iter().all(|x| x.is_finite()));
+        }
+    }
+
+    // 2. CorClust stays finite on extreme inputs (corr_dist & cluster) and FM-phase KitNET
+    //    roundtrips cleanly through JSON without producing null floats.
+    let mut cc = CorClust::new(3);
+    cc.update(&[1e200, -1e200, 1.0]).unwrap();
+    cc.update(&[-1e200, 1e200, 2.0]).unwrap();
+    let d_mat = cc.corr_dist();
+    assert!(
+        d_mat.iter().all(|x| x.is_finite()),
+        "CorClust::corr_dist emitted non-finite values: {d_mat:?}"
+    );
+    assert_eq!(cc.cluster(2).iter().map(Vec::len).sum::<usize>(), 3);
+
+    #[cfg(feature = "serde")]
+    {
+        let mut kn_fm = KitNET::from_config(kitsune_rs::KitNetConfig {
+            max_autoencoder_size: 2,
+            fm_grace_period: Some(4),
+            ad_grace_period: 2,
+            ..kitsune_rs::KitNetConfig::new(3)
+        })
+        .unwrap();
+        kn_fm.process(&[1e200, -1e200, 1.0]).unwrap();
+        kn_fm.process(&[-1e200, 1e200, 2.0]).unwrap();
+        let json = kn_fm.to_json().unwrap();
+        let mut restored = KitNET::from_json(&json).unwrap();
+        assert_eq!(restored.process(&[0.5, 1.0, 1.5]).unwrap(), 0.0);
+    }
+
+    // 3. UTF-8 BOM-prefixed TSV (both headered stream auto-detection and headerless explicit TSV)
+    struct TwoByteReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl Read for TwoByteReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(2).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let bom_tsv = "\u{feff}frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst\n\
+1700000000.5\t86\t00:10:20:30:40:50\t00:a0:b0:c0:d0:e0\t10.0.0.2\t10.0.0.1\t50000\t443\t\t\t\t\t\t\t\t\t\t\t\n";
+    let mut src_bom = PacketSource::from_buf_read(BufReader::new(TwoByteReader {
+        data: bom_tsv.as_bytes(),
+        pos: 0,
+    }))
+    .unwrap();
+    assert_eq!(src_bom.format(), CaptureFormat::Tsv);
+    let mut rec = PacketRecord::default();
+    assert!(src_bom.next_packet_into(&mut rec).unwrap());
+    assert_eq!(rec.src_ip, "10.0.0.2");
+    assert_eq!(rec.dst_proto, "443");
+    assert!(!src_bom.next_packet_into(&mut rec).unwrap());
+
+    let bom_no_header = "\u{feff}1700000001.5\t64\t00:10:20:30:40:50\t00:a0:b0:c0:d0:e0\t10.0.0.9\t10.0.0.8\t1234\t80\t\t\t\t\t\t\t\t\t\t\t\n";
+    let mut src_nh = PacketSource::with_format(
+        io::Cursor::new(bom_no_header.as_bytes()),
+        CaptureFormat::Tsv,
+    )
+    .unwrap();
+    assert!(src_nh.next_packet_into(&mut rec).unwrap());
+    assert_eq!(rec.src_ip, "10.0.0.9");
+    assert_eq!(rec.dst_proto, "80");
+
+    // 4. Kitsune::set_eviction and FeatureExtractor::set_eviction update live eviction policy
+    let mut kitsune = Kitsune::from_bytes(
+        bom_tsv.as_bytes(),
+        KitsuneConfig {
+            fm_grace_period: Some(1),
+            ad_grace_period: 1,
+            max_entries: Some(20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    kitsune.set_eviction(Some(10), 1e-3, true).unwrap();
+    assert!(kitsune.set_eviction(Some(0), 1e-3, true).is_err());
+    assert!(kitsune.proc_next_packet().unwrap().is_some());
+}

@@ -475,6 +475,19 @@ impl<R: BufRead> Kitsune<R> {
         self.fe.set_max_entries(max_entries)
     }
 
+    /// Configures periodic decayed-record cleanup and on-full eviction across all underlying
+    /// AfterImage tables.
+    #[inline]
+    pub fn set_eviction(
+        &mut self,
+        cleanup_interval: Option<usize>,
+        cutoff_weight: f64,
+        evict_on_full: bool,
+    ) -> Result<()> {
+        self.fe
+            .set_eviction(cleanup_interval, cutoff_weight, evict_on_full)
+    }
+
     /// Decays all tracked AfterImage stream tables to `cur_time` and removes records with
     /// `weight <= cutoff_weight`. Returns the total number of 1D entries evicted.
     #[inline]

@@ -38,7 +38,10 @@ impl<R: BufRead> TsvReader<R> {
                 return Ok(false);
             }
 
-            let line = self.line_buf.trim_end_matches(['\r', '\n']);
+            let mut line = self.line_buf.trim_end_matches(['\r', '\n']);
+            if !self.header_consumed {
+                line = line.strip_prefix('\u{feff}').unwrap_or(line);
+            }
             if line.is_empty() {
                 continue;
             }

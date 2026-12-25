@@ -1459,3 +1459,154 @@ def test_fortran_batch_huge_m_overflow_and_load_state_overrides(
     ):
         assert cli_main(bad_cli) == 1
         capsys.readouterr()
+
+
+def test_paper_overflow_bom_tsv_bool_limit_and_state_eviction_apis(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    from kitsune_rs._cli import main as cli_main
+
+    # 1. Paper & Compat NetStat remain finite on extreme bidirectional values + decay
+    #    and roundtrip cleanly through JSON without null-float corruption
+    for mode in ("compat", "paper"):
+        ns = NetStat(mode=mode)
+        for sip, sp, dip, dp, sz, ts in (
+            ("10.0.0.1", "80", "10.0.0.2", "443", 1e200, 1.0),
+            ("10.0.0.2", "443", "10.0.0.1", "80", 1e200, 1.1),
+            ("10.0.0.1", "80", "10.0.0.2", "443", 2e200, 1.2),
+            ("10.0.0.2", "443", "10.0.0.1", "80", 2e200, 1.3),
+            ("10.0.0.1", "80", "10.0.0.2", "443", 100.0, 1000.0),
+        ):
+            vec = ns.update_get_stats(
+                0,
+                "00:11:22:33:44:55",
+                "aa:bb:cc:dd:ee:ff",
+                sip,
+                sp,
+                dip,
+                dp,
+                sz,
+                ts,
+            )
+            assert np.all(np.isfinite(vec)), f"mode={mode} t={ts} non-finite"
+        ns_round = NetStat.from_json(ns.to_json())
+        assert ns_round.mode == mode
+
+    # 2. CorClust and FM-phase KitNET handle extreme inputs without NaN or broken JSON
+    cc = CorClust(3)
+    cc.update([1e200, -1e200, 1.0])
+    cc.update([-1e200, 1e200, 2.0])
+    assert np.all(np.isfinite(cc.corr_dist()))
+    assert sum(len(c) for c in cc.cluster(2)) == 3
+
+    kn_fm = KitNET(3, max_autoencoder_size=2, fm_grace_period=4, ad_grace_period=2)
+    kn_fm.process([1e200, -1e200, 1.0])
+    kn_fm.process([-1e200, 1e200, 2.0])
+    kn_restored = KitNET.from_json(kn_fm.to_json())
+    assert kn_restored.process([0.5, 1.0, 1.5]) == 0.0
+
+    # 3. UTF-8 BOM-prefixed TSV works from file and redirected stdin auto-detection
+    tsv_rows = [
+        "frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\t"
+        "tcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\t"
+        "icmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\t"
+        "arp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst"
+    ]
+    for i in range(25):
+        tsv_rows.append(
+            f"{1700000000.0 + i * 0.001:.3f}\t64\t00:11:22:33:44:55\t"
+            f"aa:bb:cc:dd:ee:ff\t10.0.0.{i + 1}\t10.0.1.1\t{10000 + i}\t443\t"
+            "\t\t\t\t\t\t\t\t\t\t"
+        )
+    bom_bytes = b"\xef\xbb\xbf" + ("\n".join(tsv_rows) + "\n").encode("utf-8")
+    bom_tsv = tmp_path / "bom.tsv"
+    bom_tsv.write_bytes(bom_bytes)
+
+    with FeatureExtractor(bom_tsv) as fe_bom:
+        assert fe_bom.format == "tsv"
+        mat = fe_bom.extract_all()
+        assert mat.shape == (25, 100)
+
+    monkeypatch.setattr(sys, "stdin", io.BytesIO(bom_bytes))
+    assert cli_main(["extract", "-", "--limit", "2"]) == 0
+    assert len(capsys.readouterr().out.strip().splitlines()) == 3
+    monkeypatch.undo()
+
+    # 4. Boolean limit values are rejected cleanly
+    for bad_bool in (True, False):
+        with pytest.raises(ValueError):
+            IncStatDB(limit=bad_bool)
+        with pytest.raises(ValueError):
+            FeatureExtractor(bom_tsv, limit=bad_bool)
+        with pytest.raises(ValueError):
+            Kitsune(bom_tsv, limit=bad_bool)
+
+    # 5. Kitsune.from_state_json, from_state runtime overrides, and set_eviction
+    k_src = Kitsune(
+        bom_tsv,
+        mode="paper",
+        lambdas=[5.0, 1.0],
+        fm_grace_period=2,
+        ad_grace_period=4,
+    )
+    k_src.process_all()
+    assert k_src.total_entries > 20
+    state_json = k_src.to_state_json()
+    state_file = tmp_path / "uncapped_state.json"
+    k_src.save_state(state_file)
+
+    with pytest.raises(ValueError):
+        Kitsune.from_state_json(bom_tsv, state_json, limit=True)
+
+    with Kitsune.from_state_json(
+        bom_tsv,
+        state_json,
+        max_entries=20,
+        cleanup_interval=10,
+        cutoff_weight=0.01,
+        evict_on_full=True,
+    ) as k_mem:
+        assert k_mem.phase == "executing"
+        assert k_mem.max_entries == 20
+        assert k_mem.total_entries <= 20
+        scores = k_mem.process_all()
+        assert len(scores) == 25 and np.all(np.isfinite(scores))
+        assert k_mem.total_entries <= 20
+
+    with Kitsune.from_state(
+        bom_tsv,
+        state_file,
+        max_entries=20,
+        evict_on_full=True,
+    ) as k_disk:
+        assert k_disk.total_entries <= 20
+        k_disk.set_eviction(cleanup_interval=5, cutoff_weight=1e-2, evict_on_full=True)
+        k_disk.FE.set_eviction(
+            cleanup_interval=5, cutoff_weight=1e-2, evict_on_full=True
+        )
+        with pytest.raises(ValueError):
+            k_disk.set_eviction(cleanup_interval=0)
+        with pytest.raises(ValueError):
+            k_disk.FE.set_eviction(cutoff_weight=-1.0)
+
+    ns_ev = NetStat(mode="paper", max_entries=20)
+    ns_ev.set_eviction(cleanup_interval=5, cutoff_weight=1e-3, evict_on_full=True)
+    with pytest.raises(ValueError):
+        ns_ev.set_eviction(cleanup_interval=0)
+    for i in range(30):
+        ns_ev.update_get_stats(
+            0,
+            "00:11:22:33:44:55",
+            "aa:bb:cc:dd:ee:ff",
+            f"10.2.0.{i + 1}",
+            str(20000 + i),
+            "10.0.0.1",
+            "443",
+            64.0,
+            i * 0.001,
+        )
+        assert ns_ev.total_entries <= 20

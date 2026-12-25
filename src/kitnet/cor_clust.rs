@@ -59,6 +59,11 @@ impl CorClust {
                 "CorClust deserialized state has inconsistent buffer dimensions".into(),
             ));
         }
+        if let Some((idx, &bad)) = self.c.iter().enumerate().find(|(_, &v)| !v.is_finite()) {
+            return Err(KitsuneError::InvalidParameter(format!(
+                "CorClust deserialized c[{idx}] must be finite, got {bad}"
+            )));
+        }
         if let Some((idx, &bad)) = self
             .c_rs
             .iter()
@@ -67,6 +72,11 @@ impl CorClust {
         {
             return Err(KitsuneError::InvalidParameter(format!(
                 "CorClust deserialized c_rs[{idx}] must be finite and non-negative, got {bad}"
+            )));
+        }
+        if let Some((idx, &bad)) = self.c_mat.iter().enumerate().find(|(_, &v)| !v.is_finite()) {
+            return Err(KitsuneError::InvalidParameter(format!(
+                "CorClust deserialized c_mat[{idx}] must be finite, got {bad}"
             )));
         }
         Ok(())
@@ -106,9 +116,9 @@ impl CorClust {
 
         for i in 0..self.n {
             let xi = x[i];
-            self.c[i] += xi;
-            let crt = xi - self.c[i] / n_f;
-            self.c_rs[i] += crt * crt;
+            self.c[i] = (self.c[i] + xi).clamp(-f64::MAX, f64::MAX);
+            let crt = (xi - self.c[i] / n_f).clamp(-f64::MAX, f64::MAX);
+            self.c_rs[i] = (self.c_rs[i] + crt * crt).min(f64::MAX);
             self.scratch_crt[i] = crt;
         }
 
@@ -117,7 +127,7 @@ impl CorClust {
             let ci = crt_slice[i];
             let row = &mut self.c_mat[i * self.n..(i + 1) * self.n];
             for j in 0..self.n {
-                row[j] += ci * crt_slice[j];
+                row[j] = (row[j] + ci * crt_slice[j]).clamp(-f64::MAX, f64::MAX);
             }
         }
     }
@@ -143,6 +153,14 @@ impl CorClust {
                 let mut d = 1.0 - self.c_mat[i * n + j] / denom;
                 if d < 0.0 {
                     d = 0.0;
+                } else if !d.is_finite() {
+                    d = if i == j {
+                        0.0
+                    } else if d.is_nan() {
+                        1.0
+                    } else {
+                        2.0
+                    };
                 }
                 d_mat[i * n + j] = d;
             }

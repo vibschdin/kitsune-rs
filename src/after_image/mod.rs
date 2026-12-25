@@ -116,6 +116,15 @@ impl IncStat {
         let time_diff = timestamp - self.last_timestamp;
         if time_diff > 0.0 {
             let factor = 2.0_f64.powf(-self.lambda * time_diff);
+            if factor == 0.0 {
+                self.cf1 = 0.0;
+                self.cf2 = 0.0;
+                self.w = 0.0;
+                self.last_timestamp = timestamp;
+                self.cur_mean = f64::NAN;
+                self.cur_var = f64::NAN;
+                return;
+            }
             self.cf1 *= factor;
             self.cf2 *= factor;
             self.w *= factor;
@@ -140,8 +149,8 @@ impl IncStat {
         }
         self.process_decay(t);
 
-        self.cf1 += v;
-        self.cf2 += v * v;
+        self.cf1 = (self.cf1 + v).clamp(-f64::MAX, f64::MAX);
+        self.cf2 = (self.cf2 + v * v).min(f64::MAX);
         self.w += 1.0;
         self.cur_mean = f64::NAN;
         self.cur_var = f64::NAN;
@@ -253,10 +262,16 @@ impl IncStatCov {
         let time_diff = t - self.last_timestamp_cf3;
         if time_diff > 0.0 {
             let factor = 2.0_f64.powf(-lambda * time_diff);
-            self.cf3 *= factor;
-            self.w3 *= factor;
+            if factor == 0.0 {
+                self.cf3 = 0.0;
+                self.w3 = 0.0;
+                self.last_res[res_idx] = 0.0;
+            } else {
+                self.cf3 *= factor;
+                self.w3 *= factor;
+                self.last_res[res_idx] *= factor;
+            }
             self.last_timestamp_cf3 = t;
-            self.last_res[res_idx] *= factor;
         }
     }
 
@@ -490,7 +505,7 @@ impl IncStatDB {
     }
 
     /// Returns `true` if automatic lowest-weight eviction on capacity full is enabled.
-    #[cfg(all(feature = "cli", feature = "serde"))]
+    #[cfg(all(any(feature = "cli", feature = "python"), feature = "serde"))]
     #[inline]
     pub(crate) fn evict_on_full(&self) -> bool {
         self.evict_on_full
@@ -911,6 +926,14 @@ impl IncStatDB {
                         stat.w
                     )));
                 }
+                if !stat.cf1.is_finite()
+                    || !stat.cf2.is_finite()
+                    || !stat.last_timestamp.is_finite()
+                {
+                    return Err(KitsuneError::InvalidParameter(format!(
+                        "IncStatDB deserialized stat[{idx}] has non-finite accumulator or timestamp"
+                    )));
+                }
                 for &cov_idx in &stat.covs {
                     let Some(Some(cov)) = self.covs.get(cov_idx) else {
                         return Err(KitsuneError::InvalidParameter(format!(
@@ -932,6 +955,15 @@ impl IncStatDB {
                     return Err(KitsuneError::InvalidParameter(format!(
                         "IncStatDB deserialized cov[{ci}] has invalid weight {}",
                         cov.w3
+                    )));
+                }
+                if !cov.cf3.is_finite()
+                    || !cov.last_res[0].is_finite()
+                    || !cov.last_res[1].is_finite()
+                    || !cov.last_timestamp_cf3.is_finite()
+                {
+                    return Err(KitsuneError::InvalidParameter(format!(
+                        "IncStatDB deserialized cov[{ci}] has non-finite covariance state"
                     )));
                 }
                 for &s_idx in &cov.stats {
@@ -1028,10 +1060,10 @@ impl IncStatDB {
 
         // Compute and update residual product
         let mean = self.stat_mut(src_stat_idx).mean();
-        let res = v - mean;
+        let res = (v - mean).clamp(-f64::MAX, f64::MAX);
         let resid = res * self.cov(cov_idx).last_res[1 - inc];
         let cov = self.cov_mut(cov_idx);
-        cov.cf3 += resid;
+        cov.cf3 = (cov.cf3 + resid).clamp(-f64::MAX, f64::MAX);
         cov.w3 += 1.0;
         cov.last_res[inc] = res;
     }
@@ -1082,9 +1114,23 @@ impl IncStatDB {
                 let pair = self.cov(cov_idx).stats;
                 let w_sum = self.stat(pair[0]).w + self.stat(pair[1]).w;
                 let cf3 = self.cov(cov_idx).cf3;
-                let cov_val = if w_sum > 0.0 { cf3 / w_sum } else { 0.0 };
+                let cov_val = if w_sum > 0.0 {
+                    let c = cf3 / w_sum;
+                    if c.is_finite() {
+                        c
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 let pcc = if ss > 1e-15 {
-                    (cov_val / ss).clamp(-1.0, 1.0)
+                    let raw = cov_val / ss;
+                    if raw.is_nan() {
+                        0.0
+                    } else {
+                        raw.clamp(-1.0, 1.0)
+                    }
                 } else {
                     0.0
                 };
