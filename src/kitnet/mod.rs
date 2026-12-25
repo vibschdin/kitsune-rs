@@ -248,31 +248,25 @@ impl KitNET {
             .as_ref()
             .ok_or(KitsuneError::ModelNotReady)?;
 
-        self.ensemble_layer.clear();
-        self.ensemble_layer.reserve(fmap.len());
-        for cluster in fmap {
-            let params = AutoencoderParams {
-                n_visible: cluster.len(),
+        let make_ae = |n_visible| {
+            DenoisingAutoencoder::new(AutoencoderParams {
+                n_visible,
                 n_hidden: 0,
                 lr: self.lr,
                 corruption_level: 0.0,
                 grace_period: 0,
                 hidden_ratio: Some(self.hr),
                 seed: self.seed,
-            };
-            self.ensemble_layer.push(DenoisingAutoencoder::new(params)?);
+            })
+        };
+
+        self.ensemble_layer.clear();
+        self.ensemble_layer.reserve(fmap.len());
+        for cluster in fmap {
+            self.ensemble_layer.push(make_ae(cluster.len())?);
         }
 
-        let out_params = AutoencoderParams {
-            n_visible: fmap.len(),
-            n_hidden: 0,
-            lr: self.lr,
-            corruption_level: 0.0,
-            grace_period: 0,
-            hidden_ratio: Some(self.hr),
-            seed: self.seed,
-        };
-        self.output_layer = Some(DenoisingAutoencoder::new(out_params)?);
+        self.output_layer = Some(make_ae(fmap.len())?);
         self.scratch_l1.resize(fmap.len(), 0.0);
         Ok(())
     }

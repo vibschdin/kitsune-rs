@@ -69,33 +69,33 @@ fn default_nan() -> f64 {
 /// Damped incremental 1D stream statistics tracker (`incStat` in `AfterImage.py`).
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) struct IncStat {
+struct IncStat {
     /// Stream identifier.
-    pub(crate) id: Box<str>,
+    id: Box<str>,
     /// Damped linear sum (CF₁).
-    pub(crate) cf1: f64,
+    cf1: f64,
     /// Damped sum of squares (CF₂).
-    pub(crate) cf2: f64,
+    cf2: f64,
     /// Damped weight (`w`). Initialized to `1e-20` to avoid zero-division on creation.
-    pub(crate) w: f64,
+    w: f64,
     /// If `true`, values inserted are replaced by inter-arrival time differences (jitter).
-    pub(crate) is_type_diff: bool,
+    is_type_diff: bool,
     /// Exponential decay rate λ.
-    pub(crate) lambda: f64,
+    lambda: f64,
     /// Timestamp of the most recent observation or decay update.
-    pub(crate) last_timestamp: f64,
+    last_timestamp: f64,
     #[cfg_attr(feature = "serde", serde(skip, default = "default_nan"))]
     cur_mean: f64,
     #[cfg_attr(feature = "serde", serde(skip, default = "default_nan"))]
     cur_var: f64,
     /// Arena indices into `IncStatDB::covs` referencing covariance trackers linked to this stream.
-    pub(crate) covs: Vec<usize>,
+    covs: Vec<usize>,
 }
 
 impl IncStat {
     /// Creates a new damped incremental statistics tracker.
     #[inline]
-    pub(crate) fn new(lambda: f64, id: &str, init_time: f64, is_type_diff: bool) -> Self {
+    fn new(lambda: f64, id: &str, init_time: f64, is_type_diff: bool) -> Self {
         Self {
             id: id.into(),
             cf1: 0.0,
@@ -133,7 +133,7 @@ impl IncStat {
     /// Updates internal accumulators (`CF1`, `CF2`, `w`) with a single observation `(v, t)`
     /// and returns the effective value `v_eff` used (for `is_type_diff`, this is the inter-arrival time).
     #[inline]
-    pub(crate) fn insert_local(&mut self, mut v: f64, t: f64) -> f64 {
+    fn insert_local(&mut self, mut v: f64, t: f64) -> f64 {
         if self.is_type_diff {
             let dif = t - self.last_timestamp;
             v = if dif > 0.0 { dif } else { 0.0 };
@@ -217,22 +217,22 @@ impl IncStat {
 /// Damped incremental 2D covariance tracker between two streams (`incStat_cov` in `AfterImage.py`).
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) struct IncStatCov {
+struct IncStatCov {
     /// Arena indices `[idx0, idx1]` into `IncStatDB::stats`.
-    pub(crate) stats: [usize; 2],
+    stats: [usize; 2],
     /// Most recent mean-centered residuals `[r0, r1]`.
-    pub(crate) last_res: [f64; 2],
+    last_res: [f64; 2],
     /// Damped sum of residual products (CF₃).
-    pub(crate) cf3: f64,
+    cf3: f64,
     /// Damped weight (`w3`).
-    pub(crate) w3: f64,
+    w3: f64,
     /// Timestamp of most recent CF₃ update/decay.
-    pub(crate) last_timestamp_cf3: f64,
+    last_timestamp_cf3: f64,
 }
 
 impl IncStatCov {
     #[inline]
-    pub(crate) fn new(s0: usize, s1: usize, init_time: f64) -> Self {
+    fn new(s0: usize, s1: usize, init_time: f64) -> Self {
         Self {
             stats: [s0, s1],
             last_res: [0.0, 0.0],
@@ -243,7 +243,7 @@ impl IncStatCov {
     }
 
     #[inline]
-    pub(crate) fn process_decay(&mut self, t: f64, res_idx: usize, lambda: f64) {
+    fn process_decay(&mut self, t: f64, res_idx: usize, lambda: f64) {
         let time_diff = t - self.last_timestamp_cf3;
         if time_diff > 0.0 {
             let factor = 2.0_f64.powf(-lambda * time_diff);
@@ -514,6 +514,17 @@ impl IncStatDB {
     }
 
     #[inline]
+    fn resolve_valid_lambda(&self, lambda: f64) -> Result<f64> {
+        let lam = self.resolve_lambda(lambda);
+        if !lam.is_finite() || lam <= 0.0 {
+            return Err(KitsuneError::InvalidParameter(format!(
+                "AfterImage decay factor lambda must be a positive finite number, got {lam}"
+            )));
+        }
+        Ok(lam)
+    }
+
+    #[inline]
     fn lookup_index(&self, id: &str, lambda: f64) -> Option<usize> {
         let bits = lambda.to_bits();
         self.by_key.get(id).and_then(|slots| slots.get(bits))
@@ -777,17 +788,8 @@ impl IncStatDB {
         is_type_diff: bool,
         protected: Option<usize>,
     ) -> Result<usize> {
-        if !init_time.is_finite() {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "AfterImage timestamp must be finite, got {init_time}"
-            )));
-        }
-        let lambda = self.resolve_lambda(lambda);
-        if !lambda.is_finite() || lambda <= 0.0 {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "AfterImage decay factor lambda must be a positive finite number, got {lambda}"
-            )));
-        }
+        debug_assert!(init_time.is_finite());
+        debug_assert!(lambda.is_finite() && lambda > 0.0);
         let bits = lambda.to_bits();
 
         if let Some(slots) = self.by_key.get(id) {
@@ -1075,7 +1077,8 @@ impl IncStatDB {
                 "AfterImage observation must be finite, got t={t}, v={v}"
             )));
         }
-        let idx = self.register_with_protected(id, lambda, t, is_type_diff, None)?;
+        let lam = self.resolve_valid_lambda(lambda)?;
+        let idx = self.register_with_protected(id, lam, t, is_type_diff, None)?;
         self.insert_and_update_covs(idx, v, t);
         Ok(self.pull_1d_stats(idx))
     }
@@ -1116,7 +1119,7 @@ impl IncStatDB {
                 "AfterImage 1D2D observation must be finite, got t={t1}, v={v1}"
             )));
         }
-        let lam = self.resolve_lambda(lambda);
+        let lam = self.resolve_valid_lambda(lambda)?;
         let idx1 = self.register_with_protected(id1, lam, t1, false, None)?;
         let idx2 = self.register_with_protected(id2, lam, t1, false, Some(idx1))?;
         Ok(self.update_get_1d2d_by_indices(idx1, idx2, t1, v1))

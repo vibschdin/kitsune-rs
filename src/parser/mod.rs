@@ -297,7 +297,7 @@ impl<R: BufRead> PacketSource<R> {
 
     /// Auto-detects [`CaptureFormat`] by reading the leading magic/header bytes of `reader`
     /// (resilient to short reads on pipes/streams, falling back to `path` extension for `.tsv`).
-    pub(crate) fn from_buf_read_auto(mut reader: R, path: Option<&Path>) -> Result<Self> {
+    fn from_buf_read_auto(mut reader: R, path: Option<&Path>) -> Result<Self> {
         const TSV_PREFIX: &[u8; 16] = b"frame.time_epoch";
         let mut probe = [0u8; 16];
         let mut n = 0usize;
@@ -331,24 +331,20 @@ impl<R: BufRead> PacketSource<R> {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
 
-        if matches!(ext.as_deref(), Some("tsv")) {
+        let is_tsv = matches!(ext.as_deref(), Some("tsv")) || {
+            if n == 4 && probe[..4] == TSV_PREFIX[..4] {
+                read_probe_up_to(&mut reader, &mut probe, &mut n, TSV_PREFIX.len())?;
+                n == TSV_PREFIX.len() && &probe[..TSV_PREFIX.len()] == TSV_PREFIX
+            } else {
+                false
+            }
+        };
+
+        if is_tsv {
             return Ok(Self {
                 format: CaptureFormat::Tsv,
                 inner: SourceKind::Tsv(TsvReader::new(PrefixedBufReader::new(reader, &probe[..n]))),
             });
-        }
-
-        if n == 4 && probe[..4] == TSV_PREFIX[..4] {
-            read_probe_up_to(&mut reader, &mut probe, &mut n, TSV_PREFIX.len())?;
-            if n == TSV_PREFIX.len() && &probe[..TSV_PREFIX.len()] == TSV_PREFIX {
-                return Ok(Self {
-                    format: CaptureFormat::Tsv,
-                    inner: SourceKind::Tsv(TsvReader::new(PrefixedBufReader::new(
-                        reader,
-                        &probe[..n],
-                    ))),
-                });
-            }
         }
 
         let name = path

@@ -27,7 +27,7 @@ const LINKTYPE_LINUX_SLL: u32 = 113;
 const LINKTYPE_LINUX_SLL2: u32 = 276;
 
 #[inline]
-pub(crate) fn write_mac(out: &mut String, bytes: &[u8]) {
+fn write_mac(out: &mut String, bytes: &[u8]) {
     out.clear();
     if bytes.len() < 6 {
         return;
@@ -46,7 +46,7 @@ pub(crate) fn write_mac(out: &mut String, bytes: &[u8]) {
 }
 
 #[inline]
-pub(crate) fn write_u16_dec(out: &mut String, mut val: u16) {
+fn write_u16_dec(out: &mut String, mut val: u16) {
     out.clear();
     if val == 0 {
         out.push('0');
@@ -63,7 +63,7 @@ pub(crate) fn write_u16_dec(out: &mut String, mut val: u16) {
 }
 
 #[inline]
-pub(crate) fn write_ipv4(out: &mut String, bytes: [u8; 4]) {
+fn write_ipv4(out: &mut String, bytes: [u8; 4]) {
     out.clear();
     let mut buf = [0u8; 15];
     let mut len = 0;
@@ -90,7 +90,7 @@ pub(crate) fn write_ipv4(out: &mut String, bytes: [u8; 4]) {
 }
 
 #[inline]
-pub(crate) fn write_ipv6(out: &mut String, bytes: &[u8]) {
+fn write_ipv6(out: &mut String, bytes: &[u8]) {
     out.clear();
     if let Ok(arr) = <[u8; 16]>::try_from(bytes) {
         let addr = Ipv6Addr::from(arr);

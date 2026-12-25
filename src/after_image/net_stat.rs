@@ -686,40 +686,33 @@ impl NetStat {
 
     /// Returns the ordered list of feature names (`100` in `Compat`, `115` in `Paper` for 5 λ).
     pub fn get_net_stat_headers(&self) -> Vec<String> {
-        let l_len = self.lambdas.len();
-        let include_h = self.mode == AfterImageMode::Paper;
-        let mut mi_headers = Vec::with_capacity(3 * l_len);
-        let mut h_headers = Vec::with_capacity(if include_h { 3 * l_len } else { 0 });
-        let mut hh_headers = Vec::with_capacity(7 * l_len);
-        let mut hh_jit_headers = Vec::with_capacity(3 * l_len);
-        let mut hphp_headers = Vec::with_capacity(7 * l_len);
-
-        for &lam in &self.lambdas {
-            for h in self.ht_mi.get_headers_1d(lam, false) {
-                mi_headers.push(format!("MI_dir_{h}"));
-            }
-            if include_h {
-                for h in self.ht_src.get_headers_1d(lam, false) {
-                    h_headers.push(format!("H_{h}"));
-                }
-            }
-            for h in self.ht_h.get_headers_1d2d(lam) {
-                hh_headers.push(format!("HH_{h}"));
-            }
-            for h in self.ht_jit.get_headers_1d(lam, false) {
-                hh_jit_headers.push(format!("HH_jit_{h}"));
-            }
-            for h in self.ht_hp.get_headers_1d2d(lam) {
-                hphp_headers.push(format!("HpHp_{h}"));
-            }
-        }
-
         let mut all = Vec::with_capacity(self.num_features());
-        all.extend(mi_headers);
-        all.extend(h_headers);
-        all.extend(hh_headers);
-        all.extend(hh_jit_headers);
-        all.extend(hphp_headers);
+        let push_1d = |out: &mut Vec<String>, prefix: &str| {
+            for &lam in &self.lambdas {
+                out.push(format!("{prefix}_{lam}_weight"));
+                out.push(format!("{prefix}_{lam}_mean"));
+                out.push(format!("{prefix}_{lam}_std"));
+            }
+        };
+        let push_1d2d = |out: &mut Vec<String>, prefix: &str| {
+            for &lam in &self.lambdas {
+                out.push(format!("{prefix}_{lam}_weight_0"));
+                out.push(format!("{prefix}_{lam}_mean_0"));
+                out.push(format!("{prefix}_{lam}_std_0"));
+                out.push(format!("{prefix}_{lam}_radius_0_1"));
+                out.push(format!("{prefix}_{lam}_magnitude_0_1"));
+                out.push(format!("{prefix}_{lam}_covariance_0_1"));
+                out.push(format!("{prefix}_{lam}_pcc_0_1"));
+            }
+        };
+
+        push_1d(&mut all, "MI_dir");
+        if self.mode == AfterImageMode::Paper {
+            push_1d(&mut all, "H");
+        }
+        push_1d2d(&mut all, "HH");
+        push_1d(&mut all, "HH_jit");
+        push_1d2d(&mut all, "HpHp");
         all
     }
 

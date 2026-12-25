@@ -495,35 +495,33 @@ fn run(
             };
 
             #[cfg(feature = "serde")]
-            let mut kitsune = if let Some(ref state_path) = load_state {
+            let (nstat, preloaded_model) = if let Some(ref state_path) = load_state {
                 let json = std::fs::read_to_string(state_path)?;
                 let snap = KitsuneSnapshot::from_json(&json)?;
-                let source = open_path_or_stream(&input, parsed_format, || stdin)?;
-                let fe = FeatureExtractor::from_source(source, limit, snap.net_stat);
-                Kitsune::from_feature_extractor_with_model(fe, snap.kitnet)?
+                (snap.net_stat, Some(snap.kitnet))
             } else {
-                let preloaded_model = match load_model {
+                let model = match load_model {
                     Some(ref model_path) => {
                         let json = std::fs::read_to_string(model_path)?;
                         Some(KitNET::from_json(&json)?)
                     }
                     None => None,
                 };
-                let nstat = config.build_net_stat()?;
-                let source = open_path_or_stream(&input, parsed_format, || stdin)?;
-                let fe = FeatureExtractor::from_source(source, limit, nstat);
-                match preloaded_model {
-                    Some(model) => Kitsune::from_feature_extractor_with_model(fe, model)?,
-                    None => Kitsune::from_feature_extractor(fe, config)?,
-                }
+                (config.build_net_stat()?, model)
             };
             #[cfg(not(feature = "serde"))]
-            let mut kitsune = {
-                let nstat = config.build_net_stat()?;
-                let source = open_path_or_stream(&input, parsed_format, || stdin)?;
-                let fe = FeatureExtractor::from_source(source, limit, nstat);
-                Kitsune::from_feature_extractor(fe, config)?
+            let nstat = config.build_net_stat()?;
+
+            let source = open_path_or_stream(&input, parsed_format, || stdin)?;
+            let fe = FeatureExtractor::from_source(source, limit, nstat);
+
+            #[cfg(feature = "serde")]
+            let mut kitsune = match preloaded_model {
+                Some(model) => Kitsune::from_feature_extractor_with_model(fe, model)?,
+                None => Kitsune::from_feature_extractor(fe, config)?,
             };
+            #[cfg(not(feature = "serde"))]
+            let mut kitsune = Kitsune::from_feature_extractor(fe, config)?;
             execute_pipeline(&mut kitsune, &opts, stdout, stderr, check_interrupt)
         }
 

@@ -389,11 +389,6 @@ impl DenoisingAutoencoder {
 
         // 5. Parameter update: W += lr * (outer(tilde_x, L_h1) + outer(L_h2, y))
         let lr = self.params.lr;
-        let tilde: &[f64] = if corrupt > 0.0 {
-            &self.buf_tilde
-        } else {
-            &self.buf_x
-        };
         for (i, &tx) in tilde.iter().enumerate() {
             let lh2 = self.buf_lh2[i];
             let w_row = &mut self.w[i * n_hid..(i + 1) * n_hid];

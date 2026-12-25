@@ -270,7 +270,7 @@ fn erfc_cody(x: f64) -> f64 {
 
 /// Log survival function `ln(1 - Φ(z))` of the standard normal distribution without underflow
 /// for arbitrarily large positive `z`.
-pub(crate) fn norm_log_sf(z: f64) -> f64 {
+fn norm_log_sf(z: f64) -> f64 {
     if z <= 8.0 {
         let sf = 0.5 * erfc_cody(z * FRAC_1_SQRT_2);
         sf.clamp(f64::MIN_POSITIVE, 1.0).ln()
@@ -285,7 +285,7 @@ pub(crate) fn norm_log_sf(z: f64) -> f64 {
 /// Inverse standard normal CDF `Φ⁻¹(p)` for `p ∈ (0, 1)` (Peter Acklam's rational approximation,
 /// relative error `< 1.15e-9` across the entire domain).
 #[allow(clippy::excessive_precision)]
-pub(crate) fn norm_ppf(p: f64) -> f64 {
+fn norm_ppf(p: f64) -> f64 {
     const A: [f64; 6] = [
         -3.969683028665376e+01,
         2.209460984245205e+02,

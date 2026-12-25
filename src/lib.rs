@@ -412,12 +412,14 @@ impl<R: BufRead> Kitsune<R> {
     /// and borrowed [`PacketRecord`] metadata.
     #[inline]
     pub fn proc_next_packet_with_meta(&mut self) -> Result<Option<(usize, f64, &PacketRecord)>> {
-        if !self.fe.next_vector_into(&mut self.feature_buf)? {
+        let Some(rmse) = self.proc_next_packet()? else {
             return Ok(None);
-        }
-        let rmse = self.anom_detector.process(&self.feature_buf)?;
-        let idx = self.fe.packets_processed();
-        Ok(Some((idx, rmse, self.fe.last_packet())))
+        };
+        Ok(Some((
+            self.fe.packets_processed(),
+            rmse,
+            self.fe.last_packet(),
+        )))
     }
 
     /// Processes all remaining packets in the capture stream and returns their RMSE scores.
