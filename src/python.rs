@@ -51,6 +51,16 @@ fn to_py_err(err: KitsuneError) -> PyErr {
     }
 }
 
+#[cfg(feature = "serde")]
+fn read_text_file(path: &Path) -> PyResult<String> {
+    std::fs::read_to_string(path).map_err(|e| PyIOError::new_err(e.to_string()))
+}
+
+#[cfg(feature = "serde")]
+fn write_text_file(path: &Path, content: &str) -> PyResult<()> {
+    std::fs::write(path, content).map_err(|e| PyIOError::new_err(e.to_string()))
+}
+
 fn parse_limit(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
     let Some(any) = obj else {
         return Ok(None);
@@ -675,14 +685,14 @@ impl PyKitNET {
     #[cfg(feature = "serde")]
     fn save(&self, path: std::path::PathBuf) -> PyResult<()> {
         let json = self.inner.to_json().map_err(to_py_err)?;
-        std::fs::write(&path, json).map_err(|e| PyIOError::new_err(e.to_string()))
+        write_text_file(&path, &json)
     }
 
     /// Loads a `KitNET` detector from a JSON file on disk.
     #[cfg(feature = "serde")]
     #[staticmethod]
     fn load(path: std::path::PathBuf) -> PyResult<Self> {
-        let json = std::fs::read_to_string(&path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        let json = read_text_file(&path)?;
         Self::from_json(&json)
     }
 }
@@ -953,14 +963,14 @@ impl PyNetStat {
     #[cfg(feature = "serde")]
     fn save(&self, path: std::path::PathBuf) -> PyResult<()> {
         let json = self.inner.to_json().map_err(to_py_err)?;
-        std::fs::write(&path, json).map_err(|e| PyIOError::new_err(e.to_string()))
+        write_text_file(&path, &json)
     }
 
     /// Loads a `NetStat` instance from a JSON file on disk.
     #[cfg(feature = "serde")]
     #[staticmethod]
     fn load(path: std::path::PathBuf) -> PyResult<Self> {
-        let json = std::fs::read_to_string(&path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        let json = read_text_file(&path)?;
         Self::from_json(&json)
     }
 
@@ -1299,8 +1309,7 @@ impl PyKitsune {
         format: Option<&str>,
     ) -> PyResult<Self> {
         let lim = parse_limit(limit)?;
-        let json =
-            std::fs::read_to_string(&state_path).map_err(|e| PyIOError::new_err(e.to_string()))?;
+        let json = read_text_file(&state_path)?;
         let snap = KitsuneSnapshot::from_json(&json).map_err(to_py_err)?;
         let source = open_packet_source(&file_path, format).map_err(to_py_err)?;
         let fe = FeatureExtractor::from_source(source, lim, snap.net_stat);
@@ -1510,7 +1519,7 @@ impl PyKitsune {
     #[cfg(feature = "serde")]
     fn save_model(&self, path: std::path::PathBuf) -> PyResult<()> {
         let json = self.inner.anom_detector().to_json().map_err(to_py_err)?;
-        std::fs::write(&path, json).map_err(|e| PyIOError::new_err(e.to_string()))
+        write_text_file(&path, &json)
     }
 
     /// Serializes both `KitNET` and live `NetStat` state to a warm-restart JSON string.
@@ -1523,7 +1532,7 @@ impl PyKitsune {
     #[cfg(feature = "serde")]
     fn save_state(&self, path: std::path::PathBuf) -> PyResult<()> {
         let json = self.inner.snapshot().to_json().map_err(to_py_err)?;
-        std::fs::write(&path, json).map_err(|e| PyIOError::new_err(e.to_string()))
+        write_text_file(&path, &json)
     }
 
     /// Returns a cloned snapshot of the underlying AfterImage `NetStat` engine.

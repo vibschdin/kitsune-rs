@@ -56,12 +56,6 @@ impl<R: Read> PcapReader<R> {
         Self::with_magic(reader, magic)
     }
 
-    /// Link-layer header type reported by the PCAP global header.
-    #[inline]
-    pub fn linktype(&self) -> u32 {
-        self.linktype
-    }
-
     /// Reads and decodes the next packet into `rec`. Returns `Ok(false)` on clean EOF.
     pub fn next_packet_into(&mut self, rec: &mut PacketRecord) -> Result<bool> {
         let mut phdr = [0u8; 16];

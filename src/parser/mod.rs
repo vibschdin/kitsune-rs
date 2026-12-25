@@ -54,8 +54,6 @@ impl CaptureFormat {
 /// Decoded per-packet header metadata consumed by [`NetStat`].
 #[derive(Debug, Clone)]
 pub struct PacketRecord {
-    /// `Some(0)` for IPv4 / ARP / ICMP, `Some(1)` for IPv6, `None` for non-IP L2 traffic.
-    pub ip_type: Option<u8>,
     /// Source Ethernet MAC address (`xx:xx:xx:xx:xx:xx` or empty on raw L3 links).
     pub src_mac: String,
     /// Destination Ethernet MAC address (`xx:xx:xx:xx:xx:xx` or empty on raw L3 links).
@@ -87,7 +85,6 @@ impl PacketRecord {
     /// Creates a `PacketRecord` with pre-allocated field buffers for zero-allocation reuse.
     pub fn with_capacity() -> Self {
         Self {
-            ip_type: None,
             src_mac: String::with_capacity(20),
             dst_mac: String::with_capacity(20),
             src_ip: String::with_capacity(48),
@@ -102,7 +99,6 @@ impl PacketRecord {
 
     #[inline]
     pub(crate) fn reset(&mut self, frame_len: u32, timestamp: f64) {
-        self.ip_type = None;
         self.src_mac.clear();
         self.dst_mac.clear();
         self.src_ip.clear();

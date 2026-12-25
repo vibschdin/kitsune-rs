@@ -326,10 +326,7 @@ impl DenoisingAutoencoder {
             }
             let xn = (xi - self.norm_min[i]) / (self.norm_max[i] - self.norm_min[i] + NORM_EPS);
             self.buf_x[i] = xn;
-            if corrupt > 0.0 {
-                let rng = self
-                    .rng
-                    .get_or_insert_with(|| Mt19937::new(self.params.seed));
+            if let Some(rng) = self.rng.as_mut() {
                 self.buf_tilde[i] = rng.bernoulli(1.0 - corrupt) * xn;
             }
         }

@@ -10,21 +10,21 @@ use std::net::Ipv6Addr;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// BSD loopback encapsulation (`DLT_NULL`, link-layer header type `0`).
-pub const LINKTYPE_NULL: u32 = 0;
+const LINKTYPE_NULL: u32 = 0;
 /// IEEE 802.3 Ethernet (`DLT_EN10MB`, link-layer header type `1`).
-pub const LINKTYPE_ETHERNET: u32 = 1;
+pub(crate) const LINKTYPE_ETHERNET: u32 = 1;
 /// Raw IPv4/IPv6 packets (`DLT_RAW` on OpenBSD, link-layer header type `12`).
-pub const LINKTYPE_RAW_ALT1: u32 = 12;
+const LINKTYPE_RAW_ALT1: u32 = 12;
 /// Raw IPv4/IPv6 packets (`DLT_RAW` on BSD/macOS, link-layer header type `14`).
-pub const LINKTYPE_RAW_ALT2: u32 = 14;
+const LINKTYPE_RAW_ALT2: u32 = 14;
 /// Standard libpcap Raw IPv4/IPv6 packets (`LINKTYPE_RAW`, link-layer header type `101`).
-pub const LINKTYPE_RAW: u32 = 101;
+const LINKTYPE_RAW: u32 = 101;
 /// OpenBSD loopback encapsulation (`DLT_LOOP`, link-layer header type `108`).
-pub const LINKTYPE_LOOP: u32 = 108;
+const LINKTYPE_LOOP: u32 = 108;
 /// Linux cooked-mode capture v1 (`DLT_LINUX_SLL`, link-layer header type `113`).
-pub const LINKTYPE_LINUX_SLL: u32 = 113;
+const LINKTYPE_LINUX_SLL: u32 = 113;
 /// Linux cooked-mode capture v2 (`DLT_LINUX_SLL2`, link-layer header type `276`).
-pub const LINKTYPE_LINUX_SLL2: u32 = 276;
+const LINKTYPE_LINUX_SLL2: u32 = 276;
 
 #[inline]
 pub(crate) fn write_mac(out: &mut String, bytes: &[u8]) {
@@ -100,7 +100,7 @@ pub(crate) fn write_ipv6(out: &mut String, bytes: &[u8]) {
 
 /// Decodes a raw captured frame under `linktype` into `rec` with zero per-packet heap allocations,
 /// replicating the exact protocol extraction rules of `FeatureExtractor.py` (`tshark` / `scapy`).
-pub fn decode_frame_into(
+pub(crate) fn decode_frame_into(
     buf: &[u8],
     linktype: u32,
     orig_len: u32,
@@ -184,7 +184,6 @@ pub fn decode_frame_into(
 
     match ethertype {
         0x0800 if buf.len() >= off + 20 => {
-            rec.ip_type = Some(0);
             let ihl = ((buf[off] & 0x0f) as usize) * 4;
             let proto = buf[off + 9];
             let frag_off = u16::from_be_bytes([buf[off + 6], buf[off + 7]]) & 0x1fff;
@@ -236,7 +235,6 @@ pub fn decode_frame_into(
             }
         }
         0x86dd if buf.len() >= off + 40 => {
-            rec.ip_type = Some(1);
             let mut nh = buf[off + 6];
             write_ipv6(&mut rec.src_ip, &buf[off + 8..off + 24]);
             write_ipv6(&mut rec.dst_ip, &buf[off + 24..off + 40]);
@@ -307,11 +305,9 @@ pub fn decode_frame_into(
             rec.dst_proto.push_str("arp");
             write_ipv4(&mut rec.src_ip, arp_sip);
             write_ipv4(&mut rec.dst_ip, arp_dip);
-            rec.ip_type = Some(0);
         } else if is_icmp {
             rec.src_proto.push_str("icmp");
             rec.dst_proto.push_str("icmp");
-            rec.ip_type = Some(0);
         } else if rec.src_ip.is_empty() && rec.dst_ip.is_empty() && rec.dst_proto.is_empty() {
             rec.src_ip.push_str(&rec.src_mac);
             rec.dst_ip.push_str(&rec.dst_mac);

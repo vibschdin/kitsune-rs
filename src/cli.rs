@@ -639,26 +639,12 @@ fn execute_pipeline<R: BufRead>(
 
     loop {
         if (iter_count & 255) == 0 && check_interrupt() {
-            if let Some(mut w) = csv_writer {
-                let _ = w.flush();
-            }
             return Err(CliRunError::Interrupted);
         }
         iter_count += 1;
 
         let was_executing = kitsune.anom_detector().phase() == KitNetPhase::Executing;
-        let Some(rmse) = (match kitsune.proc_next_packet() {
-            Ok(v) => v,
-            Err(err) => {
-                if check_interrupt() {
-                    if let Some(mut w) = csv_writer {
-                        let _ = w.flush();
-                    }
-                    return Err(CliRunError::Interrupted);
-                }
-                return Err(err.into());
-            }
-        }) else {
+        let Some(rmse) = kitsune.proc_next_packet()? else {
             break;
         };
         let idx = kitsune.packets_processed();
@@ -842,20 +828,11 @@ fn write_extracted_features_to<R: BufRead, W: Write>(
     let mut row_idx = 0usize;
     loop {
         if (row_idx & 255) == 0 && check_interrupt() {
-            let _ = writer.flush();
             return Err(CliRunError::Interrupted);
         }
         row_idx += 1;
-        match fe.next_vector_into(&mut buf) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(err) => {
-                if check_interrupt() {
-                    let _ = writer.flush();
-                    return Err(CliRunError::Interrupted);
-                }
-                return Err(err.into());
-            }
+        if !fe.next_vector_into(&mut buf)? {
+            break;
         }
         for (i, &val) in buf.iter().enumerate() {
             if i > 0 {

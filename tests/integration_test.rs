@@ -1482,7 +1482,6 @@ fn test_ipv6_ah_extension_header_and_cli_new_flags() {
     let mut src = PacketSource::from_bytes(&pcap).unwrap();
     let mut rec = PacketRecord::with_capacity();
     assert!(src.next_packet_into(&mut rec).unwrap());
-    assert_eq!(rec.ip_type, Some(1));
     assert_eq!(rec.src_ip, "2001:db8::1");
     assert_eq!(rec.dst_ip, "2001:db8::2");
     assert_eq!(rec.src_proto, "44321");

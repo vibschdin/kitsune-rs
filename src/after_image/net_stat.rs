@@ -440,9 +440,6 @@ impl NetStat {
         out: &mut [f64],
     ) -> Result<()> {
         let l_len = self.lambdas.len();
-        if self.lambda_bits.len() != l_len {
-            self.lambda_bits = self.lambdas.iter().map(|l| l.to_bits()).collect();
-        }
         let expected = self.num_features();
         if out.len() != expected {
             return Err(KitsuneError::InvalidParameter(format!(
@@ -756,11 +753,6 @@ impl NetStat {
     }
 
     #[cfg(feature = "serde")]
-    pub(crate) fn hydrate_caches(&mut self) {
-        self.lambda_bits = self.lambdas.iter().map(|l| l.to_bits()).collect();
-    }
-
-    #[cfg(feature = "serde")]
     pub(crate) fn validate(&self) -> Result<()> {
         if self.lambdas.is_empty() {
             return Err(KitsuneError::InvalidParameter(
@@ -842,9 +834,10 @@ impl<'de> serde::Deserialize<'de> for NetStat {
             ht_hp: IncStatDB,
         }
         let raw = RawNetStat::deserialize(deserializer)?;
-        let mut ns = Self {
+        let lambda_bits = raw.lambdas.iter().map(|l| l.to_bits()).collect();
+        let ns = Self {
             lambdas: raw.lambdas,
-            lambda_bits: Vec::new(),
+            lambda_bits,
             mode: raw.mode,
             host_limit: raw.host_limit,
             session_limit: raw.session_limit,
@@ -862,7 +855,6 @@ impl<'de> serde::Deserialize<'de> for NetStat {
             key_buf2: String::with_capacity(96),
         };
         ns.validate().map_err(serde::de::Error::custom)?;
-        ns.hydrate_caches();
         Ok(ns)
     }
 }

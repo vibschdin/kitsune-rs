@@ -112,7 +112,7 @@ impl IncStat {
 
     /// Applies exponential decay `2^(-λ (t - t_last))` when `timestamp > last_timestamp`.
     #[inline]
-    pub fn process_decay(&mut self, timestamp: f64) -> f64 {
+    pub fn process_decay(&mut self, timestamp: f64) {
         let time_diff = timestamp - self.last_timestamp;
         if time_diff > 0.0 {
             let factor = 2.0_f64.powf(-self.lambda * time_diff);
@@ -128,9 +128,6 @@ impl IncStat {
                 self.cur_mean = f64::NAN;
                 self.cur_var = f64::NAN;
             }
-            factor
-        } else {
-            1.0
         }
     }
 
@@ -210,18 +207,9 @@ impl IncStat {
     /// Computes and caches 1D summary `[weight, mean, variance]`, matching `AfterImage.py`'s `allstats_1D()`.
     #[inline]
     pub fn allstats_1d(&mut self) -> [f64; 3] {
-        self.cur_mean = if self.w == 0.0 {
-            0.0
-        } else {
-            self.cf1 / self.w
-        };
-        let raw = if self.w == 0.0 {
-            0.0
-        } else {
-            self.cf2 / self.w
-        };
-        self.cur_var = (raw - self.cur_mean * self.cur_mean).abs();
-        [self.w, self.cur_mean, self.cur_var]
+        let m = self.mean();
+        let v = self.var();
+        [self.w, m, v]
     }
 
     /// Computes 1D summary `[weight, mean, std]` (actual standard deviation `σ`, Paper Table I).
@@ -262,38 +250,14 @@ impl IncStatCov {
     }
 
     #[inline]
-    pub(crate) fn process_decay(&mut self, t: f64, micro_inc_indx: usize, lambda: f64) -> f64 {
+    pub(crate) fn process_decay(&mut self, t: f64, res_idx: usize, lambda: f64) {
         let time_diff = t - self.last_timestamp_cf3;
         if time_diff > 0.0 {
             let factor = 2.0_f64.powf(-lambda * time_diff);
             self.cf3 *= factor;
             self.w3 *= factor;
             self.last_timestamp_cf3 = t;
-            self.last_res[micro_inc_indx] *= factor;
-            factor
-        } else {
-            1.0
-        }
-    }
-
-    #[inline]
-    pub(crate) fn process_decay_paper(
-        &mut self,
-        t: f64,
-        micro_inc_indx: usize,
-        lambda: f64,
-    ) -> f64 {
-        let time_diff = t - self.last_timestamp_cf3;
-        if time_diff > 0.0 {
-            let factor = 2.0_f64.powf(-lambda * time_diff);
-            self.cf3 *= factor;
-            self.w3 *= factor;
-            self.last_timestamp_cf3 = t;
-            // Decay the *other* stream's stored residual that will be multiplied next
-            self.last_res[1 - micro_inc_indx] *= factor;
-            factor
-        } else {
-            1.0
+            self.last_res[res_idx] *= factor;
         }
     }
 
@@ -1017,13 +981,14 @@ impl IncStatDB {
         // Decay other stream
         self.stat_mut(other_idx).process_decay(t);
 
-        // Decay residuals
+        // Decay residuals (Paper decays the other stream's stored residual; Compat matches AfterImage.py)
         let lambda = self.stat(src_stat_idx).lambda;
-        if self.mode == AfterImageMode::Paper {
-            self.cov_mut(cov_idx).process_decay_paper(t, inc, lambda);
+        let res_idx = if self.mode == AfterImageMode::Paper {
+            1 - inc
         } else {
-            self.cov_mut(cov_idx).process_decay(t, inc, lambda);
-        }
+            inc
+        };
+        self.cov_mut(cov_idx).process_decay(t, res_idx, lambda);
 
         // Compute and update residual product
         let mean = self.stat_mut(src_stat_idx).mean();
@@ -1139,6 +1104,26 @@ impl IncStatDB {
         Ok(self.pull_1d_stats(idx))
     }
 
+    #[inline]
+    fn update_get_1d2d_by_indices(&mut self, idx1: usize, idx2: usize, t: f64, v: f64) -> [f64; 7] {
+        let (s1, cov_idx) = if self.mode == AfterImageMode::Paper {
+            // Single clean update without Kitsune-py's double update_cov quirk
+            let cov_idx = self.get_or_create_cov_for_indices(idx1, idx2, t);
+            let v_eff = self.stat_mut(idx1).insert_local(v, t);
+            self.update_cov_by_index(cov_idx, idx1, v_eff, t);
+            (self.stat_mut(idx1).allstats_1d_std(), cov_idx)
+        } else {
+            // Exact Compat semantics (1D update incl. existing covs, then 2D update)
+            self.insert_and_update_covs(idx1, v, t);
+            let s1 = self.pull_1d_stats(idx1);
+            let cov_idx = self.get_or_create_cov_for_indices(idx1, idx2, t);
+            self.update_cov_by_index(cov_idx, idx1, v, t);
+            (s1, cov_idx)
+        };
+        let s2 = self.cov_stats2(cov_idx);
+        [s1[0], s1[1], s1[2], s2[0], s2[1], s2[2], s2[3]]
+    }
+
     /// Updates 1D and 2D stats for `(id1, id2)` with `(t1, v1)` and returns
     /// `[weight, mean, var_or_std, radius, magnitude, cov, pcc]`.
     #[inline]
@@ -1156,24 +1141,9 @@ impl IncStatDB {
             )));
         }
         let lam = self.resolve_lambda(lambda);
-        if self.mode == AfterImageMode::Paper {
-            // Single clean update without Kitsune-py's double update_cov quirk
-            let idx1 = self.register_with_protected(id1, lam, t1, false, None)?;
-            let idx2 = self.register_with_protected(id2, lam, t1, false, Some(idx1))?;
-            let cov_idx = self.get_or_create_cov_for_indices(idx1, idx2, t1);
-            let v_eff = self.stat_mut(idx1).insert_local(v1, t1);
-            self.update_cov_by_index(cov_idx, idx1, v_eff, t1);
-            let s1 = self.stat_mut(idx1).allstats_1d_std();
-            let s2 = self.cov_stats2(cov_idx);
-            return Ok([s1[0], s1[1], s1[2], s2[0], s2[1], s2[2], s2[3]]);
-        }
-        let idx1 = self.update_indexed(id1, t1, v1, lam, false)?;
-        let s1 = self.pull_1d_stats(idx1);
+        let idx1 = self.register_with_protected(id1, lam, t1, false, None)?;
         let idx2 = self.register_with_protected(id2, lam, t1, false, Some(idx1))?;
-        let cov_idx = self.get_or_create_cov_for_indices(idx1, idx2, t1);
-        self.update_cov_by_index(cov_idx, idx1, v1, t1);
-        let s2 = self.cov_stats2(cov_idx);
-        Ok([s1[0], s1[1], s1[2], s2[0], s2[1], s2[2], s2[3]])
+        Ok(self.update_get_1d2d_by_indices(idx1, idx2, t1, v1))
     }
 
     /// Updates 1D stats for `id` across all `lambdas` in a **single hash lookup** on warm keys,
@@ -1252,33 +1222,10 @@ impl IncStatDB {
             };
 
             if hit1 && hit2 {
-                if self.mode == AfterImageMode::Paper {
-                    for i in 0..n {
-                        let idx1 = idxs1[i];
-                        let idx2 = idxs2[i];
-                        let cov_idx = self.get_or_create_cov_for_indices(idx1, idx2, t);
-                        let v_eff = self.stat_mut(idx1).insert_local(v, t);
-                        self.update_cov_by_index(cov_idx, idx1, v_eff, t);
-                        let s1 = self.stat_mut(idx1).allstats_1d_std();
-                        let s2 = self.cov_stats2(cov_idx);
-                        let base = i * 7;
-                        out[base..base + 3].copy_from_slice(&s1);
-                        out[base + 3..base + 7].copy_from_slice(&s2);
-                    }
-                } else {
-                    // Exact Compat semantics (1D update incl. existing covs, then 2D update)
-                    for i in 0..n {
-                        let idx1 = idxs1[i];
-                        let idx2 = idxs2[i];
-                        self.insert_and_update_covs(idx1, v, t);
-                        let s1 = self.pull_1d_stats(idx1);
-                        let cov_idx = self.get_or_create_cov_for_indices(idx1, idx2, t);
-                        self.update_cov_by_index(cov_idx, idx1, v, t);
-                        let s2 = self.cov_stats2(cov_idx);
-                        let base = i * 7;
-                        out[base..base + 3].copy_from_slice(&s1);
-                        out[base + 3..base + 7].copy_from_slice(&s2);
-                    }
+                for i in 0..n {
+                    let s = self.update_get_1d2d_by_indices(idxs1[i], idxs2[i], t, v);
+                    let base = i * 7;
+                    out[base..base + 7].copy_from_slice(&s);
                 }
                 return Ok(());
             }

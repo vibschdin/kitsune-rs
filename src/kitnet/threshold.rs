@@ -112,7 +112,7 @@ impl LogNormalCalibrator {
     /// Computes the RMSE cutoff threshold `φ` corresponding to false-alarm significance level `alpha`
     /// (`0.0 < alpha < 1.0`), such that `P(S >= φ) = alpha`.
     pub fn threshold_for_alpha(&self, alpha: f64) -> Option<f64> {
-        if !alpha.is_finite() || !(0.0..1.0).contains(&alpha) || alpha == 0.0 {
+        if !(alpha > 0.0 && alpha < 1.0) {
             return None;
         }
         let mu = self.mean()?;

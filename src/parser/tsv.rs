@@ -79,11 +79,9 @@ impl<R: BufRead> TsvReader<R> {
             if !cols[4].is_empty() {
                 rec.src_ip.push_str(cols[4]);
                 rec.dst_ip.push_str(cols[5]);
-                rec.ip_type = Some(0);
             } else if !cols[17].is_empty() {
                 rec.src_ip.push_str(cols[17]);
                 rec.dst_ip.push_str(cols[18]);
-                rec.ip_type = Some(1);
             }
 
             rec.src_proto.push_str(cols[6]);
@@ -103,11 +101,9 @@ impl<R: BufRead> TsvReader<R> {
                     rec.src_ip.push_str(cols[14]);
                     rec.dst_ip.clear();
                     rec.dst_ip.push_str(cols[16]);
-                    rec.ip_type = Some(0);
                 } else if !cols[10].is_empty() {
                     rec.src_proto.push_str("icmp");
                     rec.dst_proto.push_str("icmp");
-                    rec.ip_type = Some(0);
                 } else if rec.src_ip.is_empty() && rec.dst_ip.is_empty() && rec.dst_proto.is_empty()
                 {
                     rec.src_ip.push_str(cols[2]);

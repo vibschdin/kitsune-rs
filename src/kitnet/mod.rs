@@ -559,7 +559,7 @@ impl KitNET {
             0.0
         } else {
             if let Some(guard) = self.train_threshold {
-                let out_trained = self.output_layer.as_ref().map_or(0, |a| a.n_trained());
+                let out_trained = self.n_effective_ad_trained();
                 let bootstrap = (self.ad_grace_period / 4).clamp(1, 500);
                 if out_trained >= bootstrap {
                     let pre_score = self.score(x)?;
