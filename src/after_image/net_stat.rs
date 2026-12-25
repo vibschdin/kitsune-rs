@@ -27,24 +27,17 @@ pub struct NetStat {
     lambdas: Vec<f64>,
     #[cfg_attr(feature = "serde", serde(skip))]
     lambda_bits: Vec<u64>,
-    #[cfg_attr(feature = "serde", serde(default))]
     mode: AfterImageMode,
     host_limit: usize,
     session_limit: usize,
     mac_host_limit: usize,
-    #[cfg_attr(feature = "serde", serde(default))]
     max_entries: Option<usize>,
-    #[cfg_attr(feature = "serde", serde(default))]
     cleanup_interval: Option<usize>,
-    #[cfg_attr(feature = "serde", serde(default = "default_cutoff_weight"))]
     cutoff_weight: f64,
-    #[cfg_attr(feature = "serde", serde(default))]
     evict_on_full: bool,
-    #[cfg_attr(feature = "serde", serde(default))]
     packets_seen: usize,
     ht_jit: IncStatDB,
     ht_mi: IncStatDB,
-    #[cfg_attr(feature = "serde", serde(default))]
     ht_src: IncStatDB,
     ht_h: IncStatDB,
     ht_hp: IncStatDB,
@@ -237,35 +230,43 @@ impl NetStat {
         self.max_entries
     }
 
+    fn partition_budget<const N: usize>(
+        budget: usize,
+        pcts: [u128; N],
+        mins: [usize; N],
+    ) -> [usize; N] {
+        let mut caps = [0usize; N];
+        let last = N - 1;
+        for i in 0..last {
+            caps[i] = (((budget as u128) * pcts[i]) / 100) as usize;
+            if caps[i] < mins[i] {
+                caps[i] = mins[i];
+            }
+        }
+        let used: usize = caps[..last].iter().sum();
+        if used + mins[last] <= budget {
+            caps[last] = budget - used;
+        } else {
+            caps[last] = mins[last];
+            let mut excess = used + mins[last] - budget;
+            for i in 0..last {
+                if excess == 0 {
+                    break;
+                }
+                let take = (caps[i] - mins[i]).min(excess);
+                caps[i] -= take;
+                excess -= take;
+            }
+        }
+        caps
+    }
+
     fn apply_max_entries(&mut self, budget: usize) {
-        let pct = |p: u128| ((budget as u128 * p) / 100) as usize;
         match self.mode {
             AfterImageMode::Paper => {
                 // 5 active tables: MI (15%), H (10%), HH (25%), HH_jit (15%), HpHp (35%)
                 // 2D covariance tables (HH, HpHp) require at least 2 slots each.
-                let mins = [1usize, 1, 2, 1, 2];
-                let mut caps = [
-                    pct(15).max(mins[0]),
-                    pct(10).max(mins[1]),
-                    pct(25).max(mins[2]),
-                    pct(15).max(mins[3]),
-                    0usize,
-                ];
-                let used: usize = caps[..4].iter().sum();
-                if used + mins[4] <= budget {
-                    caps[4] = budget - used;
-                } else {
-                    caps[4] = mins[4];
-                    let mut excess = used + mins[4] - budget;
-                    for i in 0..4 {
-                        if excess == 0 {
-                            break;
-                        }
-                        let take = (caps[i] - mins[i]).min(excess);
-                        caps[i] -= take;
-                        excess -= take;
-                    }
-                }
+                let caps = Self::partition_budget(budget, [15, 10, 25, 15, 35], [1, 1, 2, 1, 2]);
                 self.ht_mi.set_limit(caps[0]);
                 self.ht_src.set_limit(caps[1]);
                 self.ht_h.set_limit(caps[2]);
@@ -275,28 +276,7 @@ impl NetStat {
             AfterImageMode::Compat => {
                 // 4 active tables: MI (15%), HH (25%), HH_jit (20%), HpHp (40%); H unused
                 // 2D covariance tables (HH, HpHp) require at least 2 slots each.
-                let mins = [1usize, 2, 1, 2];
-                let mut caps = [
-                    pct(15).max(mins[0]),
-                    pct(25).max(mins[1]),
-                    pct(20).max(mins[2]),
-                    0usize,
-                ];
-                let used: usize = caps[..3].iter().sum();
-                if used + mins[3] <= budget {
-                    caps[3] = budget - used;
-                } else {
-                    caps[3] = mins[3];
-                    let mut excess = used + mins[3] - budget;
-                    for i in 0..3 {
-                        if excess == 0 {
-                            break;
-                        }
-                        let take = (caps[i] - mins[i]).min(excess);
-                        caps[i] -= take;
-                        excess -= take;
-                    }
-                }
+                let caps = Self::partition_budget(budget, [15, 25, 20, 40], [1, 2, 1, 2]);
                 self.ht_mi.set_limit(caps[0]);
                 self.ht_src.set_limit(0);
                 self.ht_h.set_limit(caps[1]);

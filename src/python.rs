@@ -6,7 +6,7 @@ use crate::error::{KitsuneError, Result};
 use crate::kitnet::{
     AutoencoderParams, CorClust, DenoisingAutoencoder, KitNET, KitNetConfig, LogNormalCalibrator,
 };
-use crate::parser::{CaptureFormat, FeatureExtractor, PacketSource};
+use crate::parser::{open_buffered_file, CaptureFormat, FeatureExtractor, PacketSource};
 #[cfg(feature = "serde")]
 use crate::KitsuneSnapshot;
 use crate::{Kitsune, KitsuneConfig};
@@ -16,7 +16,6 @@ use numpy::{
 };
 use pyo3::exceptions::{PyIOError, PyLookupError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 #[cfg(feature = "cli")]
 use std::io::{Read, Write};
@@ -33,20 +32,10 @@ fn open_packet_source(
     if path.as_os_str() == "-" {
         let reader: Box<dyn BufRead + Send + Sync> =
             Box::new(BufReader::with_capacity(128 * 1024, io::stdin()));
-        match parsed_format {
-            Some(fmt) => PacketSource::with_format(reader, fmt),
-            None => PacketSource::from_buf_read_auto(reader, None),
-        }
+        PacketSource::from_buf_read_with_format(reader, parsed_format, None)
     } else {
-        let file = File::open(path).map_err(|e| {
-            KitsuneError::Io(io::Error::new(e.kind(), format!("{}: {e}", path.display())))
-        })?;
-        let reader: Box<dyn BufRead + Send + Sync> =
-            Box::new(BufReader::with_capacity(256 * 1024, file));
-        match parsed_format {
-            Some(fmt) => PacketSource::with_format(reader, fmt),
-            None => PacketSource::from_buf_read_auto(reader, Some(path)),
-        }
+        let reader: Box<dyn BufRead + Send + Sync> = Box::new(open_buffered_file(path)?);
+        PacketSource::from_buf_read_with_format(reader, parsed_format, Some(path))
     }
 }
 
@@ -135,6 +124,49 @@ fn with_f64_slice<T>(obj: &Bound<'_, PyAny>, f: impl FnOnce(&[f64]) -> Result<T>
     }
     let owned: Vec<f64> = obj.extract()?;
     f(&owned).map_err(to_py_err)
+}
+
+fn run_kitnet_batch<'py, F>(
+    py: Python<'py>,
+    detector: &mut KitNET,
+    x_batch: PyReadonlyArray2<'py, f64>,
+    mut step: F,
+) -> PyResult<Bound<'py, PyArray1<f64>>>
+where
+    F: FnMut(&mut KitNET, &[f64]) -> Result<f64> + Send,
+{
+    let shape = x_batch.shape();
+    let (rows, cols) = (shape[0], shape[1]);
+    if cols != detector.num_features() {
+        return Err(PyValueError::new_err(format!(
+            "Expected 2D array with {} columns, got {}",
+            detector.num_features(),
+            cols
+        )));
+    }
+
+    let scores = if let Ok(flat) = x_batch.as_slice() {
+        py.detach(|| {
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                out.push(step(detector, &flat[r * cols..(r + 1) * cols])?);
+            }
+            Ok::<Vec<f64>, KitsuneError>(out)
+        })
+        .map_err(to_py_err)?
+    } else {
+        let owned: Vec<f64> = x_batch.as_array().iter().copied().collect();
+        py.detach(|| {
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                out.push(step(detector, &owned[r * cols..(r + 1) * cols])?);
+            }
+            Ok::<Vec<f64>, KitsuneError>(out)
+        })
+        .map_err(to_py_err)?
+    };
+
+    Ok(PyArray1::from_vec(py, scores))
 }
 
 /// Online 3-layer tied-weight Denoising Autoencoder (`dA`).
@@ -634,41 +666,7 @@ impl PyKitNET {
         py: Python<'py>,
         x_batch: PyReadonlyArray2<'py, f64>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let shape = x_batch.shape();
-        let (rows, cols) = (shape[0], shape[1]);
-        if cols != self.inner.num_features() {
-            return Err(PyValueError::new_err(format!(
-                "Expected 2D array with {} columns, got {}",
-                self.inner.num_features(),
-                cols
-            )));
-        }
-
-        let detector = &mut self.inner;
-        let scores = if let Ok(flat) = x_batch.as_slice() {
-            py.detach(|| {
-                let mut out = Vec::with_capacity(rows);
-                for r in 0..rows {
-                    let row = &flat[r * cols..(r + 1) * cols];
-                    out.push(detector.process(row)?);
-                }
-                Ok::<Vec<f64>, KitsuneError>(out)
-            })
-            .map_err(to_py_err)?
-        } else {
-            let owned: Vec<f64> = x_batch.as_array().iter().copied().collect();
-            py.detach(|| {
-                let mut out = Vec::with_capacity(rows);
-                for r in 0..rows {
-                    let row = &owned[r * cols..(r + 1) * cols];
-                    out.push(detector.process(row)?);
-                }
-                Ok::<Vec<f64>, KitsuneError>(out)
-            })
-            .map_err(to_py_err)?
-        };
-
-        Ok(PyArray1::from_vec(py, scores))
+        run_kitnet_batch(py, &mut self.inner, x_batch, KitNET::process)
     }
 
     /// Executes anomaly scoring on a 2D `(N, n_features)` NumPy `float64` matrix with GIL detached.
@@ -677,41 +675,7 @@ impl PyKitNET {
         py: Python<'py>,
         x_batch: PyReadonlyArray2<'py, f64>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let shape = x_batch.shape();
-        let (rows, cols) = (shape[0], shape[1]);
-        if cols != self.inner.num_features() {
-            return Err(PyValueError::new_err(format!(
-                "Expected 2D array with {} columns, got {}",
-                self.inner.num_features(),
-                cols
-            )));
-        }
-
-        let detector = &mut self.inner;
-        let scores = if let Ok(flat) = x_batch.as_slice() {
-            py.detach(|| {
-                let mut out = Vec::with_capacity(rows);
-                for r in 0..rows {
-                    let row = &flat[r * cols..(r + 1) * cols];
-                    out.push(detector.execute(row)?);
-                }
-                Ok::<Vec<f64>, KitsuneError>(out)
-            })
-            .map_err(to_py_err)?
-        } else {
-            let owned: Vec<f64> = x_batch.as_array().iter().copied().collect();
-            py.detach(|| {
-                let mut out = Vec::with_capacity(rows);
-                for r in 0..rows {
-                    let row = &owned[r * cols..(r + 1) * cols];
-                    out.push(detector.execute(row)?);
-                }
-                Ok::<Vec<f64>, KitsuneError>(out)
-            })
-            .map_err(to_py_err)?
-        };
-
-        Ok(PyArray1::from_vec(py, scores))
+        run_kitnet_batch(py, &mut self.inner, x_batch, KitNET::execute)
     }
 
     /// Serializes the trained `KitNET` state to a JSON string.
@@ -1818,31 +1782,28 @@ enum CliWriter {
 }
 
 #[cfg(feature = "cli")]
+fn retry_eintr<T>(
+    interrupt: &CliInterruptState,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if interrupt.check_signals() {
+                    return Err(io::Error::other("interrupted"));
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
 impl Write for CliWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::NativeStdout(w, interrupt) => loop {
-                match w.write(buf) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        if interrupt.check_signals() {
-                            return Err(io::Error::other("interrupted"));
-                        }
-                        continue;
-                    }
-                    other => return other,
-                }
-            },
-            Self::NativeStderr(w, interrupt) => loop {
-                match w.write(buf) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        if interrupt.check_signals() {
-                            return Err(io::Error::other("interrupted"));
-                        }
-                        continue;
-                    }
-                    other => return other,
-                }
-            },
+            Self::NativeStdout(w, interrupt) => retry_eintr(interrupt, || w.write(buf)),
+            Self::NativeStderr(w, interrupt) => retry_eintr(interrupt, || w.write(buf)),
             Self::Python(w) => w.write(buf),
             Self::Sink(w) => w.write(buf),
         }
@@ -1850,28 +1811,8 @@ impl Write for CliWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::NativeStdout(w, interrupt) => loop {
-                match w.flush() {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        if interrupt.check_signals() {
-                            return Err(io::Error::other("interrupted"));
-                        }
-                        continue;
-                    }
-                    other => return other,
-                }
-            },
-            Self::NativeStderr(w, interrupt) => loop {
-                match w.flush() {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        if interrupt.check_signals() {
-                            return Err(io::Error::other("interrupted"));
-                        }
-                        continue;
-                    }
-                    other => return other,
-                }
-            },
+            Self::NativeStdout(w, interrupt) => retry_eintr(interrupt, || w.flush()),
+            Self::NativeStderr(w, interrupt) => retry_eintr(interrupt, || w.flush()),
             Self::Python(w) => w.flush(),
             Self::Sink(w) => w.flush(),
         }
@@ -1958,20 +1899,12 @@ enum CliReader {
 impl Read for CliReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::NativeStdin(r, interrupt) => loop {
+            Self::NativeStdin(r, interrupt) => {
                 if interrupt.check_signals() {
                     return Err(io::Error::other("interrupted"));
                 }
-                match r.read(buf) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        if interrupt.check_signals() {
-                            return Err(io::Error::other("interrupted"));
-                        }
-                        continue;
-                    }
-                    other => return other,
-                }
-            },
+                retry_eintr(interrupt, || r.read(buf))
+            }
             Self::Python(r) => r.read(buf),
             Self::Empty(r) => r.read(buf),
         }

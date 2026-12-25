@@ -218,15 +218,18 @@ impl PacketSource<BufReader<File>> {
     /// Opens a `.pcap`, `.pcapng`, or `.tsv` file from disk, auto-detecting the format from magic bytes.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path_ref = path.as_ref();
-        let file = File::open(path_ref).map_err(|e| {
-            KitsuneError::Io(std::io::Error::new(
-                e.kind(),
-                format!("{}: {e}", path_ref.display()),
-            ))
-        })?;
-        let reader = BufReader::with_capacity(256 * 1024, file);
-        Self::from_buf_read_auto(reader, Some(path_ref))
+        Self::from_buf_read_with_format(open_buffered_file(path_ref)?, None, Some(path_ref))
     }
+}
+
+pub(crate) fn open_buffered_file(path: &Path) -> Result<BufReader<File>> {
+    let file = File::open(path).map_err(|e| {
+        KitsuneError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", path.display()),
+        ))
+    })?;
+    Ok(BufReader::with_capacity(256 * 1024, file))
 }
 
 impl<'a> PacketSource<Cursor<&'a [u8]>> {
@@ -251,6 +254,17 @@ impl<R: BufRead> PacketSource<R> {
     /// (resilient to short reads on pipes and network streams).
     pub fn from_buf_read(reader: R) -> Result<Self> {
         Self::from_buf_read_auto(reader, None)
+    }
+
+    pub(crate) fn from_buf_read_with_format(
+        reader: R,
+        format: Option<CaptureFormat>,
+        path: Option<&Path>,
+    ) -> Result<Self> {
+        match format {
+            Some(fmt) => Self::with_format(reader, fmt),
+            None => Self::from_buf_read_auto(reader, path),
+        }
     }
 
     /// Auto-detects [`CaptureFormat`] by reading the leading magic/header bytes of `reader`

@@ -110,28 +110,21 @@ pub struct KitNET {
     m: usize,
     fm_grace_period: usize,
     ad_grace_period: usize,
-    #[cfg_attr(feature = "serde", serde(default))]
     cal_grace_period: usize,
-    #[cfg_attr(feature = "serde", serde(default))]
     train_threshold: Option<f64>,
-    #[cfg_attr(feature = "serde", serde(default))]
     extend_grace_on_skip: bool,
     lr: f64,
     hr: f64,
     seed: u32,
     n_trained: usize,
-    #[cfg_attr(feature = "serde", serde(default))]
     n_calibrated: usize,
-    #[cfg_attr(feature = "serde", serde(default))]
     n_skipped_contaminated: usize,
     n_executed: usize,
     feature_map: Option<Vec<Vec<usize>>>,
     fm: CorClust,
     ensemble_layer: Vec<DenoisingAutoencoder>,
     output_layer: Option<DenoisingAutoencoder>,
-    #[cfg_attr(feature = "serde", serde(default))]
     max_train_rmse: f64,
-    #[cfg_attr(feature = "serde", serde(default))]
     log_normal: LogNormalCalibrator,
     #[cfg_attr(feature = "serde", serde(skip))]
     scratch_sub: Vec<f64>,

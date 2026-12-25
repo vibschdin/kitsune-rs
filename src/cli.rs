@@ -4,9 +4,10 @@
 //! console entry point (`kitsune` / `python -m kitsune_rs`), guaranteeing identical
 //! argument parsing, validation, alerting, and CSV formatting across both frontends.
 
+use crate::parser::open_buffered_file;
 use crate::{
     AfterImageMode, CaptureFormat, FeatureExtractor, KitNetPhase, Kitsune, KitsuneConfig,
-    KitsuneError,
+    KitsuneError, PacketSource,
 };
 #[cfg(feature = "serde")]
 use crate::{KitNET, KitsuneSnapshot};
@@ -14,8 +15,8 @@ use clap::{Parser, Subcommand};
 use std::ffi::OsString;
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
-use std::io::{self, BufRead, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -428,6 +429,20 @@ where
     }
 }
 
+fn open_cli_source<'a>(
+    input: &Path,
+    format: Option<CaptureFormat>,
+    stdin: &'a mut dyn Read,
+) -> crate::Result<PacketSource<Box<dyn BufRead + 'a>>> {
+    if input.as_os_str() == "-" {
+        let reader: Box<dyn BufRead + 'a> = Box::new(BufReader::with_capacity(128 * 1024, stdin));
+        PacketSource::from_buf_read_with_format(reader, format, None)
+    } else {
+        let reader: Box<dyn BufRead + 'a> = Box::new(open_buffered_file(input)?);
+        PacketSource::from_buf_read_with_format(reader, format, Some(input))
+    }
+}
+
 fn run(
     cli: Cli,
     stdin: &mut dyn Read,
@@ -572,59 +587,31 @@ fn run(
                 quiet,
             };
 
-            if is_stdin {
-                #[cfg(feature = "serde")]
-                let mut kitsune = match (preloaded_state, preloaded_model, parsed_format) {
-                    (Some(snap), _, Some(fmt)) => {
-                        Kitsune::from_reader_with_snapshot(stdin, fmt, snap, limit)?
-                    }
-                    (Some(snap), _, None) => {
-                        Kitsune::from_reader_auto_with_snapshot(stdin, snap, limit)?
-                    }
-                    (None, Some(model), Some(fmt)) => {
-                        Kitsune::from_reader_with_model(stdin, fmt, model, config)?
-                    }
-                    (None, Some(model), None) => {
-                        Kitsune::from_reader_auto_with_model(stdin, model, config)?
-                    }
-                    (None, None, Some(fmt)) => Kitsune::from_reader(stdin, fmt, config)?,
-                    (None, None, None) => Kitsune::from_reader_auto(stdin, config)?,
-                };
-                #[cfg(not(feature = "serde"))]
-                let mut kitsune = match parsed_format {
-                    Some(fmt) => Kitsune::from_reader(stdin, fmt, config)?,
-                    None => Kitsune::from_reader_auto(stdin, config)?,
-                };
-                execute_pipeline(&mut kitsune, &opts, stdout, stderr, check_interrupt)
-            } else if let Some(fmt) = parsed_format {
-                let file = File::open(&input).map_err(|e| {
-                    KitsuneError::Io(io::Error::new(
-                        e.kind(),
-                        format!("{}: {e}", input.display()),
-                    ))
-                })?;
-                #[cfg(feature = "serde")]
-                let mut kitsune = match (preloaded_state, preloaded_model) {
-                    (Some(snap), _) => Kitsune::from_reader_with_snapshot(file, fmt, snap, limit)?,
-                    (None, Some(model)) => {
-                        Kitsune::from_reader_with_model(file, fmt, model, config)?
-                    }
-                    (None, None) => Kitsune::from_reader(file, fmt, config)?,
-                };
-                #[cfg(not(feature = "serde"))]
-                let mut kitsune = Kitsune::from_reader(file, fmt, config)?;
-                execute_pipeline(&mut kitsune, &opts, stdout, stderr, check_interrupt)
-            } else {
-                #[cfg(feature = "serde")]
-                let mut kitsune = match (preloaded_state, preloaded_model) {
-                    (Some(snap), _) => Kitsune::from_path_with_snapshot(&input, snap, limit)?,
-                    (None, Some(model)) => Kitsune::from_path_with_model(&input, model, config)?,
-                    (None, None) => Kitsune::from_path(&input, config)?,
-                };
-                #[cfg(not(feature = "serde"))]
-                let mut kitsune = Kitsune::from_path(&input, config)?;
-                execute_pipeline(&mut kitsune, &opts, stdout, stderr, check_interrupt)
-            }
+            let source = open_cli_source(&input, parsed_format, stdin)?;
+            #[cfg(feature = "serde")]
+            let mut kitsune = match (preloaded_state, preloaded_model) {
+                (Some(snap), _) => {
+                    let fe = FeatureExtractor::from_source(source, limit, snap.net_stat);
+                    Kitsune::from_feature_extractor_with_model(fe, snap.kitnet)?
+                }
+                (None, Some(model)) => {
+                    let nstat = config.build_net_stat()?;
+                    let fe = FeatureExtractor::from_source(source, limit, nstat);
+                    Kitsune::from_feature_extractor_with_model(fe, model)?
+                }
+                (None, None) => {
+                    let nstat = config.build_net_stat()?;
+                    let fe = FeatureExtractor::from_source(source, limit, nstat);
+                    Kitsune::from_feature_extractor(fe, config)?
+                }
+            };
+            #[cfg(not(feature = "serde"))]
+            let mut kitsune = {
+                let nstat = config.build_net_stat()?;
+                let fe = FeatureExtractor::from_source(source, limit, nstat);
+                Kitsune::from_feature_extractor(fe, config)?
+            };
+            execute_pipeline(&mut kitsune, &opts, stdout, stderr, check_interrupt)
         }
 
         Commands::Extract {
@@ -653,29 +640,9 @@ fn run(
                 ..Default::default()
             };
             let nstat = config.build_net_stat()?;
-
-            let is_stdin = input.as_os_str() == "-";
-            if is_stdin {
-                let mut fe = match parsed_format {
-                    Some(fmt) => {
-                        FeatureExtractor::from_reader_with_net_stat(stdin, fmt, limit, nstat)?
-                    }
-                    None => FeatureExtractor::from_reader_auto(stdin, limit, nstat)?,
-                };
-                write_extracted_features(&mut fe, output, no_header, stdout, check_interrupt)
-            } else if let Some(fmt) = parsed_format {
-                let file = File::open(&input).map_err(|e| {
-                    KitsuneError::Io(io::Error::new(
-                        e.kind(),
-                        format!("{}: {e}", input.display()),
-                    ))
-                })?;
-                let mut fe = FeatureExtractor::from_reader_with_net_stat(file, fmt, limit, nstat)?;
-                write_extracted_features(&mut fe, output, no_header, stdout, check_interrupt)
-            } else {
-                let mut fe = FeatureExtractor::open_with_net_stat(&input, limit, nstat)?;
-                write_extracted_features(&mut fe, output, no_header, stdout, check_interrupt)
-            }
+            let source = open_cli_source(&input, parsed_format, stdin)?;
+            let mut fe = FeatureExtractor::from_source(source, limit, nstat);
+            write_extracted_features(&mut fe, output, no_header, stdout, check_interrupt)
         }
     }
 }

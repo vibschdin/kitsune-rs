@@ -6,7 +6,6 @@ use crate::parser::pcap::{read_exact_or_eof, read_u16, read_u32};
 use crate::parser::PacketRecord;
 use std::io::Read;
 
-const BT_SHB: u32 = 0x0a0d_0d0a;
 const BT_IDB: u32 = 0x0000_0001;
 const BT_PB: u32 = 0x0000_0002;
 const BT_SPB: u32 = 0x0000_0003;
@@ -42,6 +41,68 @@ pub struct PcapNgReader<R: Read> {
 }
 
 impl<R: Read> PcapNgReader<R> {
+    fn parse_shb(
+        reader: &mut R,
+        len_bytes: [u8; 4],
+        bom: [u8; 4],
+        buf: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let is_le = match bom {
+            [0x4d, 0x3c, 0x2b, 0x1a] => true,
+            [0x1a, 0x2b, 0x3c, 0x4d] => false,
+            _ => {
+                return Err(KitsuneError::Parse(format!(
+                    "Invalid PCAPNG byte-order magic: {:02x?}",
+                    bom
+                )))
+            }
+        };
+        let total_len = read_u32(&len_bytes, is_le) as usize;
+        if !(28..=16 * 1024 * 1024).contains(&total_len) {
+            return Err(KitsuneError::Parse(format!(
+                "Invalid PCAPNG SHB total length: {total_len}"
+            )));
+        }
+        let rem = total_len - 12;
+        if buf.len() < rem {
+            buf.resize(rem, 0);
+        }
+        reader.read_exact(&mut buf[..rem])?;
+        Ok(is_le)
+    }
+
+    fn decode_timed_packet_block(
+        interfaces: &[InterfaceInfo],
+        body: &[u8],
+        is_le: bool,
+        block_name: &str,
+        iface_id: usize,
+        rec: &mut PacketRecord,
+    ) -> Result<()> {
+        let ts_high = read_u32(&body[4..8], is_le) as u64;
+        let ts_low = read_u32(&body[8..12], is_le) as u64;
+        let cap_len = read_u32(&body[12..16], is_le) as usize;
+        let orig_len = read_u32(&body[16..20], is_le);
+
+        if cap_len > body.len() - 20 {
+            return Err(KitsuneError::Parse(format!(
+                "PCAPNG {block_name} captured length exceeds block size"
+            )));
+        }
+        let iface = interfaces.get(iface_id).copied().unwrap_or_default();
+        let ts_raw = (ts_high << 32) | ts_low;
+        let timestamp = (iface.ts_offset as f64) + (ts_raw as f64) * iface.ts_resol;
+
+        decode_frame_into(
+            &body[20..20 + cap_len],
+            iface.linktype,
+            orig_len,
+            timestamp,
+            rec,
+        );
+        Ok(())
+    }
+
     /// Creates a `PcapNgReader` when the initial 4-byte SHB type `0x0A0D0D0A` has already been read.
     pub(crate) fn with_magic(mut reader: R, magic_bytes: [u8; 4]) -> Result<Self> {
         if magic_bytes != [0x0a, 0x0d, 0x0d, 0x0a] {
@@ -54,27 +115,13 @@ impl<R: Read> PcapNgReader<R> {
         let mut shb_head = [0u8; 8];
         reader.read_exact(&mut shb_head)?;
 
-        let bom = [shb_head[4], shb_head[5], shb_head[6], shb_head[7]];
-        let is_le = match bom {
-            [0x4d, 0x3c, 0x2b, 0x1a] => true,
-            [0x1a, 0x2b, 0x3c, 0x4d] => false,
-            _ => {
-                return Err(KitsuneError::Parse(format!(
-                    "Invalid PCAPNG byte-order magic: {:02x?}",
-                    bom
-                )))
-            }
-        };
-
-        let total_len = read_u32(&shb_head[0..4], is_le) as usize;
-        if !(28..=16 * 1024 * 1024).contains(&total_len) {
-            return Err(KitsuneError::Parse(format!(
-                "Invalid PCAPNG SHB total length: {total_len}"
-            )));
-        }
-        let rem = total_len - 12;
-        let mut buf = vec![0u8; rem.max(4096)];
-        reader.read_exact(&mut buf[..rem])?;
+        let mut buf = vec![0u8; 4096];
+        let is_le = Self::parse_shb(
+            &mut reader,
+            [shb_head[0], shb_head[1], shb_head[2], shb_head[3]],
+            [shb_head[4], shb_head[5], shb_head[6], shb_head[7]],
+            &mut buf,
+        )?;
 
         Ok(Self {
             reader,
@@ -103,27 +150,12 @@ impl<R: Read> PcapNgReader<R> {
             if bhdr[0..4] == [0x0a, 0x0d, 0x0d, 0x0a] {
                 let mut bom = [0u8; 4];
                 self.reader.read_exact(&mut bom)?;
-                self.is_le = match bom {
-                    [0x4d, 0x3c, 0x2b, 0x1a] => true,
-                    [0x1a, 0x2b, 0x3c, 0x4d] => false,
-                    _ => {
-                        return Err(KitsuneError::Parse(format!(
-                            "Invalid PCAPNG SHB byte-order magic: {:02x?}",
-                            bom
-                        )))
-                    }
-                };
-                let total_len = read_u32(&bhdr[4..8], self.is_le) as usize;
-                if !(28..=16 * 1024 * 1024).contains(&total_len) {
-                    return Err(KitsuneError::Parse(format!(
-                        "Invalid PCAPNG SHB length: {total_len}"
-                    )));
-                }
-                let rem = total_len - 12;
-                if self.buf.len() < rem {
-                    self.buf.resize(rem, 0);
-                }
-                self.reader.read_exact(&mut self.buf[..rem])?;
+                self.is_le = Self::parse_shb(
+                    &mut self.reader,
+                    [bhdr[4], bhdr[5], bhdr[6], bhdr[7]],
+                    bom,
+                    &mut self.buf,
+                )?;
                 self.interfaces.clear();
                 continue;
             }
@@ -162,27 +194,14 @@ impl<R: Read> PcapNgReader<R> {
                         return Err(KitsuneError::Parse("Truncated PCAPNG EPB block".into()));
                     }
                     let iface_id = read_u32(&body[0..4], self.is_le) as usize;
-                    let ts_high = read_u32(&body[4..8], self.is_le) as u64;
-                    let ts_low = read_u32(&body[8..12], self.is_le) as u64;
-                    let cap_len = read_u32(&body[12..16], self.is_le) as usize;
-                    let orig_len = read_u32(&body[16..20], self.is_le);
-
-                    if cap_len > body.len() - 20 {
-                        return Err(KitsuneError::Parse(
-                            "PCAPNG EPB captured length exceeds block size".into(),
-                        ));
-                    }
-                    let iface = self.interfaces.get(iface_id).copied().unwrap_or_default();
-                    let ts_raw = (ts_high << 32) | ts_low;
-                    let timestamp = (iface.ts_offset as f64) + (ts_raw as f64) * iface.ts_resol;
-
-                    decode_frame_into(
-                        &body[20..20 + cap_len],
-                        iface.linktype,
-                        orig_len,
-                        timestamp,
+                    Self::decode_timed_packet_block(
+                        &self.interfaces,
+                        body,
+                        self.is_le,
+                        "EPB",
+                        iface_id,
                         rec,
-                    );
+                    )?;
                     return Ok(true);
                 }
                 BT_SPB => {
@@ -200,30 +219,16 @@ impl<R: Read> PcapNgReader<R> {
                         return Err(KitsuneError::Parse("Truncated PCAPNG PB block".into()));
                     }
                     let iface_id = read_u16(&body[0..2], self.is_le) as usize;
-                    let ts_high = read_u32(&body[4..8], self.is_le) as u64;
-                    let ts_low = read_u32(&body[8..12], self.is_le) as u64;
-                    let cap_len = read_u32(&body[12..16], self.is_le) as usize;
-                    let orig_len = read_u32(&body[16..20], self.is_le);
-
-                    if cap_len > body.len() - 20 {
-                        return Err(KitsuneError::Parse(
-                            "PCAPNG PB captured length exceeds block size".into(),
-                        ));
-                    }
-                    let iface = self.interfaces.get(iface_id).copied().unwrap_or_default();
-                    let ts_raw = (ts_high << 32) | ts_low;
-                    let timestamp = (iface.ts_offset as f64) + (ts_raw as f64) * iface.ts_resol;
-
-                    decode_frame_into(
-                        &body[20..20 + cap_len],
-                        iface.linktype,
-                        orig_len,
-                        timestamp,
+                    Self::decode_timed_packet_block(
+                        &self.interfaces,
+                        body,
+                        self.is_le,
+                        "PB",
+                        iface_id,
                         rec,
-                    );
+                    )?;
                     return Ok(true);
                 }
-                BT_SHB => {}
                 _ => {
                     // Ignore statistics, name resolution, or custom vendor blocks
                 }

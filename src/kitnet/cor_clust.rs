@@ -13,7 +13,6 @@ use crate::error::{KitsuneError, Result};
 pub struct CorClust {
     n: usize,
     c: Vec<f64>,
-    c_r: Vec<f64>,
     c_rs: Vec<f64>,
     c_mat: Vec<f64>,
     count: usize,
@@ -37,7 +36,6 @@ impl CorClust {
         Self {
             n,
             c: vec![0.0; n],
-            c_r: vec![0.0; n],
             c_rs: vec![0.0; n],
             c_mat: vec![0.0; mat_len],
             count: 0,
@@ -56,11 +54,7 @@ impl CorClust {
         let expected_mat = self.n.checked_mul(self.n).ok_or_else(|| {
             KitsuneError::InvalidParameter("CorClust feature count overflows matrix size".into())
         })?;
-        if self.c.len() != self.n
-            || self.c_r.len() != self.n
-            || self.c_rs.len() != self.n
-            || self.c_mat.len() != expected_mat
-        {
+        if self.c.len() != self.n || self.c_rs.len() != self.n || self.c_mat.len() != expected_mat {
             return Err(KitsuneError::InvalidParameter(
                 "CorClust deserialized state has inconsistent buffer dimensions".into(),
             ));
@@ -109,7 +103,6 @@ impl CorClust {
             let xi = x[i];
             self.c[i] += xi;
             let crt = xi - self.c[i] / n_f;
-            self.c_r[i] += crt;
             self.c_rs[i] += crt * crt;
             self.scratch_crt[i] = crt;
         }
@@ -292,7 +285,6 @@ impl<'de> serde::Deserialize<'de> for CorClust {
         struct RawCorClust {
             n: usize,
             c: Vec<f64>,
-            c_r: Vec<f64>,
             c_rs: Vec<f64>,
             c_mat: Vec<f64>,
             count: usize,
@@ -301,7 +293,6 @@ impl<'de> serde::Deserialize<'de> for CorClust {
         let cc = Self {
             n: raw.n,
             c: raw.c,
-            c_r: raw.c_r,
             c_rs: raw.c_rs,
             c_mat: raw.c_mat,
             count: raw.count,

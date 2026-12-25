@@ -445,21 +445,15 @@ impl LambdaSlots {
 pub struct IncStatDB {
     limit: usize,
     default_lambda: Option<f64>,
-    #[cfg_attr(feature = "serde", serde(default))]
     mode: AfterImageMode,
-    #[cfg_attr(feature = "serde", serde(default))]
     cutoff_weight: Option<f64>,
-    #[cfg_attr(feature = "serde", serde(default))]
     evict_on_full: bool,
     total_entries: usize,
-    #[cfg_attr(feature = "serde", serde(default))]
     live_covs: usize,
     by_key: FxHashMap<Box<str>, LambdaSlots>,
     stats: Vec<Option<IncStat>>,
-    #[cfg_attr(feature = "serde", serde(default))]
     free_stats: Vec<usize>,
     covs: Vec<Option<IncStatCov>>,
-    #[cfg_attr(feature = "serde", serde(default))]
     free_covs: Vec<usize>,
     #[cfg_attr(feature = "serde", serde(skip))]
     cov_map: FxHashMap<(usize, usize), usize>,

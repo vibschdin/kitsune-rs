@@ -55,9 +55,9 @@ pub struct DenoisingAutoencoder {
     params: AutoencoderParams,
     n_visible: usize,
     n_hidden: usize,
-    #[cfg_attr(feature = "serde", serde(with = "norm_max_serde"))]
+    #[cfg_attr(feature = "serde", serde(with = "norm_serde::max"))]
     norm_max: Vec<f64>,
-    #[cfg_attr(feature = "serde", serde(with = "norm_min_serde"))]
+    #[cfg_attr(feature = "serde", serde(with = "norm_serde::min"))]
     norm_min: Vec<f64>,
     n_trained: usize,
     rng: Mt19937,
@@ -78,7 +78,7 @@ pub struct DenoisingAutoencoder {
 }
 
 #[cfg(feature = "serde")]
-mod norm_max_serde {
+mod norm_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S>(vals: &[f64], serializer: S) -> Result<S::Ok, S::Error>
@@ -92,42 +92,39 @@ mod norm_max_serde {
         encoded.serialize(serializer)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
+    fn deserialize_with_fallback<'de, D>(
+        deserializer: D,
+        fallback: f64,
+    ) -> Result<Vec<f64>, D::Error>
     where
         D: Deserializer<'de>,
     {
         let decoded = Vec::<Option<f64>>::deserialize(deserializer)?;
-        Ok(decoded
-            .into_iter()
-            .map(|v| v.unwrap_or(f64::NEG_INFINITY))
-            .collect())
-    }
-}
-
-#[cfg(feature = "serde")]
-mod norm_min_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S>(vals: &[f64], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let encoded: Vec<Option<f64>> = vals
-            .iter()
-            .map(|&v| if v.is_finite() { Some(v) } else { None })
-            .collect();
-        encoded.serialize(serializer)
+        Ok(decoded.into_iter().map(|v| v.unwrap_or(fallback)).collect())
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let decoded = Vec::<Option<f64>>::deserialize(deserializer)?;
-        Ok(decoded
-            .into_iter()
-            .map(|v| v.unwrap_or(f64::INFINITY))
-            .collect())
+    pub mod max {
+        pub use super::serialize;
+        use super::*;
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserialize_with_fallback(deserializer, f64::NEG_INFINITY)
+        }
+    }
+
+    pub mod min {
+        pub use super::serialize;
+        use super::*;
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserialize_with_fallback(deserializer, f64::INFINITY)
+        }
     }
 }
 
@@ -459,60 +456,44 @@ impl DenoisingAutoencoder {
         if n_vis <= STACK_CAP && n_hid <= STACK_CAP {
             let mut x_norm = [0.0_f64; STACK_CAP];
             let mut y = [0.0_f64; STACK_CAP];
-            y[..n_hid].copy_from_slice(&self.hbias);
-
-            for i in 0..n_vis {
-                let xn =
-                    (x[i] - self.norm_min[i]) / (self.norm_max[i] - self.norm_min[i] + NORM_EPS);
-                x_norm[i] = xn;
-                let w_row = &self.w[i * n_hid..(i + 1) * n_hid];
-                for j in 0..n_hid {
-                    y[j] += xn * w_row[j];
-                }
-            }
-            for yj in &mut y[..n_hid] {
-                *yj = sigmoid(*yj);
-            }
-
-            let mut sq_err_sum = 0.0;
-            for i in 0..n_vis {
-                let w_row = &self.w[i * n_hid..(i + 1) * n_hid];
-                let mut dot = self.vbias[i];
-                for j in 0..n_hid {
-                    dot += y[j] * w_row[j];
-                }
-                let zi = sigmoid(dot);
-                let err = x_norm[i] - zi;
-                sq_err_sum += err * err;
-            }
-            Ok((sq_err_sum / (n_vis as f64)).sqrt())
+            Ok(self.execute_with_bufs(x, &mut x_norm[..n_vis], &mut y[..n_hid]))
         } else {
-            let mut x_norm = Vec::with_capacity(n_vis);
-            let mut y = self.hbias.clone();
-            for (i, &xi) in x.iter().enumerate() {
-                let xn = (xi - self.norm_min[i]) / (self.norm_max[i] - self.norm_min[i] + NORM_EPS);
-                x_norm.push(xn);
-                let w_row = &self.w[i * n_hid..(i + 1) * n_hid];
-                for j in 0..n_hid {
-                    y[j] += xn * w_row[j];
-                }
-            }
-            for yj in &mut y {
-                *yj = sigmoid(*yj);
-            }
-            let mut sq_err_sum = 0.0;
-            for (i, &xn) in x_norm.iter().enumerate() {
-                let w_row = &self.w[i * n_hid..(i + 1) * n_hid];
-                let mut dot = self.vbias[i];
-                for j in 0..n_hid {
-                    dot += y[j] * w_row[j];
-                }
-                let zi = sigmoid(dot);
-                let err = xn - zi;
-                sq_err_sum += err * err;
-            }
-            Ok((sq_err_sum / (n_vis as f64)).sqrt())
+            let mut x_norm = vec![0.0_f64; n_vis];
+            let mut y = vec![0.0_f64; n_hid];
+            Ok(self.execute_with_bufs(x, &mut x_norm, &mut y))
         }
+    }
+
+    #[inline]
+    fn execute_with_bufs(&self, x: &[f64], x_norm: &mut [f64], y: &mut [f64]) -> f64 {
+        let n_vis = self.n_visible;
+        let n_hid = self.n_hidden;
+        y.copy_from_slice(&self.hbias);
+
+        for i in 0..n_vis {
+            let xn = (x[i] - self.norm_min[i]) / (self.norm_max[i] - self.norm_min[i] + NORM_EPS);
+            x_norm[i] = xn;
+            let w_row = &self.w[i * n_hid..(i + 1) * n_hid];
+            for j in 0..n_hid {
+                y[j] += xn * w_row[j];
+            }
+        }
+        for yj in y.iter_mut() {
+            *yj = sigmoid(*yj);
+        }
+
+        let mut sq_err_sum = 0.0;
+        for i in 0..n_vis {
+            let w_row = &self.w[i * n_hid..(i + 1) * n_hid];
+            let mut dot = self.vbias[i];
+            for j in 0..n_hid {
+                dot += y[j] * w_row[j];
+            }
+            let zi = sigmoid(dot);
+            let err = x_norm[i] - zi;
+            sq_err_sum += err * err;
+        }
+        (sq_err_sum / (n_vis as f64)).sqrt()
     }
 }
 
@@ -527,9 +508,9 @@ impl<'de> serde::Deserialize<'de> for DenoisingAutoencoder {
             params: AutoencoderParams,
             n_visible: usize,
             n_hidden: usize,
-            #[serde(with = "norm_max_serde")]
+            #[serde(with = "norm_serde::max")]
             norm_max: Vec<f64>,
-            #[serde(with = "norm_min_serde")]
+            #[serde(with = "norm_serde::min")]
             norm_min: Vec<f64>,
             n_trained: usize,
             rng: Mt19937,
