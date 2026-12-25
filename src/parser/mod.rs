@@ -214,18 +214,50 @@ impl PacketSource<BufReader<File>> {
     /// Opens a `.pcap`, `.pcapng`, or `.tsv` file from disk, auto-detecting the format from magic bytes.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path_ref = path.as_ref();
-        Self::from_buf_read_with_format(open_buffered_file(path_ref)?, None, Some(path_ref))
+        let reader = BufReader::with_capacity(256 * 1024, open_file(path_ref)?);
+        Self::from_buf_read_with_format(reader, None, Some(path_ref))
     }
 }
 
-pub(crate) fn open_buffered_file(path: &Path) -> Result<BufReader<File>> {
-    let file = File::open(path).map_err(|e| {
+fn open_file(path: &Path) -> Result<File> {
+    File::open(path).map_err(|e| {
         KitsuneError::Io(std::io::Error::new(
             e.kind(),
             format!("{}: {e}", path.display()),
         ))
-    })?;
-    Ok(BufReader::with_capacity(256 * 1024, file))
+    })
+}
+
+#[cfg(any(feature = "cli", feature = "python"))]
+pub(crate) enum PathOrStream<R> {
+    File(File),
+    Stream(R),
+}
+
+#[cfg(any(feature = "cli", feature = "python"))]
+impl<R: Read> Read for PathOrStream<R> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buf),
+            Self::Stream(stream) => stream.read(buf),
+        }
+    }
+}
+
+#[cfg(any(feature = "cli", feature = "python"))]
+pub(crate) fn open_path_or_stream<R: Read>(
+    path: &Path,
+    format: Option<CaptureFormat>,
+    stream: impl FnOnce() -> R,
+) -> Result<PacketSource<BufReader<PathOrStream<R>>>> {
+    if path.as_os_str() == "-" {
+        let reader = BufReader::with_capacity(128 * 1024, PathOrStream::Stream(stream()));
+        PacketSource::from_buf_read_with_format(reader, format, None)
+    } else {
+        let reader = BufReader::with_capacity(256 * 1024, PathOrStream::File(open_file(path)?));
+        PacketSource::from_buf_read_with_format(reader, format, Some(path))
+    }
 }
 
 impl<'a> PacketSource<Cursor<&'a [u8]>> {

@@ -98,6 +98,14 @@ pub(crate) fn write_ipv6(out: &mut String, bytes: &[u8]) {
     }
 }
 
+#[inline]
+fn write_ports(buf: &[u8], off: usize, rec: &mut PacketRecord) {
+    let sp = u16::from_be_bytes([buf[off], buf[off + 1]]);
+    let dp = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
+    write_u16_dec(&mut rec.src_proto, sp);
+    write_u16_dec(&mut rec.dst_proto, dp);
+}
+
 /// Decodes a raw captured frame under `linktype` into `rec` with zero per-packet heap allocations,
 /// replicating the exact protocol extraction rules of `FeatureExtractor.py` (`tshark` / `scapy`).
 pub(crate) fn decode_frame_into(
@@ -199,10 +207,7 @@ pub(crate) fn decode_frame_into(
             if ihl >= 20 && frag_off == 0 && buf.len() >= off + ihl {
                 let l4 = off + ihl;
                 if matches!(proto, 6 | 17) && buf.len() >= l4 + 4 {
-                    let sp = u16::from_be_bytes([buf[l4], buf[l4 + 1]]);
-                    let dp = u16::from_be_bytes([buf[l4 + 2], buf[l4 + 3]]);
-                    write_u16_dec(&mut rec.src_proto, sp);
-                    write_u16_dec(&mut rec.dst_proto, dp);
+                    write_ports(buf, l4, rec);
                     rec.has_socket = true;
                 } else if proto == 1 && buf.len() >= l4 + 4 {
                     is_icmp = true;
@@ -224,10 +229,7 @@ pub(crate) fn decode_frame_into(
                                 && matches!(in_proto, 6 | 17)
                                 && buf.len() >= in_l4 + 4
                             {
-                                let sp = u16::from_be_bytes([buf[in_l4], buf[in_l4 + 1]]);
-                                let dp = u16::from_be_bytes([buf[in_l4 + 2], buf[in_l4 + 3]]);
-                                write_u16_dec(&mut rec.src_proto, sp);
-                                write_u16_dec(&mut rec.dst_proto, dp);
+                                write_ports(buf, in_l4, rec);
                             }
                         }
                     }
@@ -266,10 +268,7 @@ pub(crate) fn decode_frame_into(
 
             if first_frag {
                 if matches!(nh, 6 | 17) && buf.len() >= l4 + 4 {
-                    let sp = u16::from_be_bytes([buf[l4], buf[l4 + 1]]);
-                    let dp = u16::from_be_bytes([buf[l4 + 2], buf[l4 + 3]]);
-                    write_u16_dec(&mut rec.src_proto, sp);
-                    write_u16_dec(&mut rec.dst_proto, dp);
+                    write_ports(buf, l4, rec);
                     rec.has_socket = true;
                 } else if nh == 58 && buf.len() >= l4 + 8 + 40 {
                     // ICMPv6 error messages (1..=4) embedding an inner IPv6 TCP/UDP packet
@@ -280,10 +279,7 @@ pub(crate) fn decode_frame_into(
                             let in_nh = buf[in_off + 6];
                             let in_l4 = in_off + 40;
                             if matches!(in_nh, 6 | 17) && buf.len() >= in_l4 + 4 {
-                                let sp = u16::from_be_bytes([buf[in_l4], buf[in_l4 + 1]]);
-                                let dp = u16::from_be_bytes([buf[in_l4 + 2], buf[in_l4 + 3]]);
-                                write_u16_dec(&mut rec.src_proto, sp);
-                                write_u16_dec(&mut rec.dst_proto, dp);
+                                write_ports(buf, in_l4, rec);
                             }
                         }
                     }

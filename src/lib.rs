@@ -133,19 +133,16 @@ pub struct KitsuneConfig {
     #[cfg_attr(feature = "serde", serde(default))]
     pub cleanup_interval: Option<usize>,
     /// Decayed weight threshold below which records are reclaimed during cleanup (default: `1e-3`).
-    #[cfg_attr(feature = "serde", serde(default = "default_config_cutoff_weight"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "crate::after_image::net_stat::default_cutoff_weight")
+    )]
     pub cutoff_weight: f64,
     /// When `true`, evict expired / lowest-weight records instead of returning an error when full.
     #[cfg_attr(feature = "serde", serde(default))]
     pub evict_on_full: bool,
     /// PRNG seed for deterministic weight initialization (default: `1234`).
     pub seed: u32,
-}
-
-#[cfg(feature = "serde")]
-#[inline]
-fn default_config_cutoff_weight() -> f64 {
-    1e-3
 }
 
 impl Default for KitsuneConfig {
@@ -167,7 +164,7 @@ impl Default for KitsuneConfig {
             host_limit: None,
             host_simplex_limit: None,
             cleanup_interval: None,
-            cutoff_weight: 1e-3,
+            cutoff_weight: crate::after_image::net_stat::DEFAULT_CUTOFF_WEIGHT,
             evict_on_full: false,
             seed: 1234,
         }

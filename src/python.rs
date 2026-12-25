@@ -6,7 +6,9 @@ use crate::error::{KitsuneError, Result};
 use crate::kitnet::{
     AutoencoderParams, CorClust, DenoisingAutoencoder, KitNET, KitNetConfig, LogNormalCalibrator,
 };
-use crate::parser::{open_buffered_file, CaptureFormat, FeatureExtractor, PacketSource};
+use crate::parser::{
+    open_path_or_stream, CaptureFormat, FeatureExtractor, PacketSource, PathOrStream,
+};
 #[cfg(feature = "serde")]
 use crate::KitsuneSnapshot;
 use crate::{Kitsune, KitsuneConfig};
@@ -16,27 +18,16 @@ use numpy::{
 };
 use pyo3::exceptions::{PyIOError, PyLookupError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufReader};
 #[cfg(feature = "cli")]
 use std::io::{Read, Write};
 use std::path::Path;
 
-fn open_packet_source(
-    path: &Path,
-    format: Option<&str>,
-) -> Result<PacketSource<Box<dyn BufRead + Send + Sync>>> {
-    let parsed_format = match format {
-        Some(f) => Some(CaptureFormat::parse(f)?),
-        None => None,
-    };
-    if path.as_os_str() == "-" {
-        let reader: Box<dyn BufRead + Send + Sync> =
-            Box::new(BufReader::with_capacity(128 * 1024, io::stdin()));
-        PacketSource::from_buf_read_with_format(reader, parsed_format, None)
-    } else {
-        let reader: Box<dyn BufRead + Send + Sync> = Box::new(open_buffered_file(path)?);
-        PacketSource::from_buf_read_with_format(reader, parsed_format, Some(path))
-    }
+type PyPacketReader = BufReader<PathOrStream<io::Stdin>>;
+
+fn open_packet_source(path: &Path, format: Option<&str>) -> Result<PacketSource<PyPacketReader>> {
+    let parsed_format = format.map(CaptureFormat::parse).transpose()?;
+    open_path_or_stream(path, parsed_format, io::stdin)
 }
 
 fn to_py_err(err: KitsuneError) -> PyErr {
@@ -134,26 +125,23 @@ where
         )));
     }
 
-    let scores = if let Ok(flat) = x_batch.as_slice() {
-        py.detach(|| {
+    let owned;
+    let flat = match x_batch.as_slice() {
+        Ok(slice) => slice,
+        Err(_) => {
+            owned = x_batch.as_array().iter().copied().collect::<Vec<f64>>();
+            owned.as_slice()
+        }
+    };
+    let scores = py
+        .detach(|| {
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
                 out.push(step(detector, &flat[r * cols..(r + 1) * cols])?);
             }
             Ok::<Vec<f64>, KitsuneError>(out)
         })
-        .map_err(to_py_err)?
-    } else {
-        let owned: Vec<f64> = x_batch.as_array().iter().copied().collect();
-        py.detach(|| {
-            let mut out = Vec::with_capacity(rows);
-            for r in 0..rows {
-                out.push(step(detector, &owned[r * cols..(r + 1) * cols])?);
-            }
-            Ok::<Vec<f64>, KitsuneError>(out)
-        })
-        .map_err(to_py_err)?
-    };
+        .map_err(to_py_err)?;
 
     Ok(PyArray1::from_vec(py, scores))
 }
@@ -887,26 +875,20 @@ impl PyNetStat {
         cutoff_weight: f64,
         evict_on_full: bool,
     ) -> PyResult<Self> {
-        if !cutoff_weight.is_finite() || cutoff_weight < 0.0 {
-            return Err(PyValueError::new_err(format!(
-                "cutoff_weight must be finite and non-negative, got {cutoff_weight}"
-            )));
-        }
         let lam = parse_lambdas(lambdas.or(Lambdas))?;
-        let resolved_host_limit = HostLimit.unwrap_or(host_limit);
-        let resolved_simplex_limit = HostSimplexLimit.unwrap_or(host_simplex_limit);
         let parsed_mode = AfterImageMode::parse(mode).map_err(to_py_err)?;
-        let mut inner =
-            NetStat::new(lam, resolved_host_limit, resolved_simplex_limit).map_err(to_py_err)?;
-        inner.set_mode(parsed_mode);
-        if let Some(budget) = max_entries {
-            inner.set_max_entries(Some(budget)).map_err(to_py_err)?;
-        }
-        if cleanup_interval.is_some() || evict_on_full {
-            inner
-                .set_eviction(cleanup_interval, cutoff_weight, evict_on_full)
-                .map_err(to_py_err)?;
-        }
+        let cfg = KitsuneConfig {
+            lambdas: lam,
+            feature_mode: parsed_mode,
+            max_entries,
+            host_limit: Some(HostLimit.unwrap_or(host_limit)),
+            host_simplex_limit: Some(HostSimplexLimit.unwrap_or(host_simplex_limit)),
+            cleanup_interval,
+            cutoff_weight,
+            evict_on_full,
+            ..Default::default()
+        };
+        let inner = cfg.build_net_stat().map_err(to_py_err)?;
         Ok(Self { inner })
     }
 
@@ -1052,7 +1034,7 @@ impl PyNetStat {
 /// Streaming packet feature extractor (`FE` in `FeatureExtractor.py`).
 #[pyclass(name = "FeatureExtractor", module = "kitsune_rs", subclass)]
 pub struct PyFeatureExtractor {
-    inner: FeatureExtractor<Box<dyn BufRead + Send + Sync>>,
+    inner: FeatureExtractor<PyPacketReader>,
 }
 
 #[pymethods]
@@ -1199,7 +1181,7 @@ impl PyFeatureExtractor {
 /// End-to-end online network intrusion detection pipeline (`Kitsune`).
 #[pyclass(name = "Kitsune", module = "kitsune_rs", subclass)]
 pub struct PyKitsune {
-    inner: Kitsune<Box<dyn BufRead + Send + Sync>>,
+    inner: Kitsune<PyPacketReader>,
 }
 
 #[pymethods]

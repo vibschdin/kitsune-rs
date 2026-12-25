@@ -4,18 +4,18 @@
 //! console entry point (`kitsune` / `python -m kitsune_rs`), guaranteeing identical
 //! argument parsing, validation, alerting, and CSV formatting across both frontends.
 
-use crate::parser::open_buffered_file;
+use crate::parser::open_path_or_stream;
 use crate::{
     AfterImageMode, CaptureFormat, FeatureExtractor, KitNetPhase, Kitsune, KitsuneConfig,
-    KitsuneError, PacketSource,
+    KitsuneError,
 };
 #[cfg(feature = "serde")]
 use crate::{KitNET, KitsuneSnapshot};
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -60,7 +60,7 @@ struct Cli {
 }
 
 #[derive(clap::Args, Debug)]
-struct RunArgs {
+struct CommonInputArgs {
     /// Path to input .pcap, .pcapng, or .tsv file ('-' reads from stdin)
     input: PathBuf,
 
@@ -72,13 +72,46 @@ struct RunArgs {
     #[arg(long, default_value = "compat")]
     mode: String,
 
-    /// Optional CSV output path for per-packet RMSE scores (defaults to summary + alerts)
-    #[arg(short, long)]
-    output: Option<PathBuf>,
-
     /// Maximum number of packets to process (default: all)
     #[arg(short, long)]
     limit: Option<usize>,
+
+    /// Comma-separated custom AfterImage decay factors λ (default: 5,3,1,0.1,0.01)
+    #[arg(long)]
+    lambdas: Option<String>,
+
+    /// Hard global entry cap across all AfterImage sub-tables (recommended anti-DoS bound)
+    #[arg(long)]
+    max_entries: Option<usize>,
+
+    /// Evict expired / lowest-weight AfterImage records when a capacity limit is reached
+    #[arg(long)]
+    evict_on_full: bool,
+}
+
+impl CommonInputArgs {
+    fn parse_common(
+        &self,
+    ) -> crate::Result<(Option<CaptureFormat>, AfterImageMode, Option<Vec<f64>>)> {
+        let parsed_format = self
+            .format
+            .as_deref()
+            .map(CaptureFormat::parse)
+            .transpose()?;
+        let feature_mode = AfterImageMode::parse(&self.mode)?;
+        let parsed_lambdas = parse_lambdas_arg(self.lambdas.as_deref())?;
+        Ok((parsed_format, feature_mode, parsed_lambdas))
+    }
+}
+
+#[derive(clap::Args, Debug)]
+struct RunArgs {
+    #[command(flatten)]
+    common: CommonInputArgs,
+
+    /// Optional CSV output path for per-packet RMSE scores (defaults to summary + alerts)
+    #[arg(short, long)]
+    output: Option<PathBuf>,
 
     /// Maximum size of any autoencoder in the KitNET ensemble layer (m)
     #[arg(short = 'm', long, default_value_t = 10)]
@@ -116,14 +149,6 @@ struct RunArgs {
     #[arg(long, default_value_t = 1234)]
     seed: u32,
 
-    /// Comma-separated custom AfterImage decay factors λ (default: 5,3,1,0.1,0.01)
-    #[arg(long)]
-    lambdas: Option<String>,
-
-    /// Hard global entry cap across all AfterImage sub-tables (recommended anti-DoS bound)
-    #[arg(long)]
-    max_entries: Option<usize>,
-
     /// Optional AfterImage host table capacity limit (anti-DoS memory bound)
     #[arg(long)]
     host_limit: Option<usize>,
@@ -139,10 +164,6 @@ struct RunArgs {
     /// Decayed weight cutoff below which old AfterImage records are reclaimed
     #[arg(long, default_value_t = 1e-3)]
     cutoff_weight: f64,
-
-    /// Evict expired / lowest-weight AfterImage records when a capacity limit is reached
-    #[arg(long)]
-    evict_on_full: bool,
 
     /// Optional fixed RMSE threshold (>=) at which individual alerts are printed
     #[arg(short, long)]
@@ -192,36 +213,12 @@ enum Commands {
 
     /// Extract AfterImage network feature vectors to CSV (supports '-' for stdin)
     Extract {
-        /// Path to input .pcap, .pcapng, or .tsv file ('-' reads from stdin)
-        input: PathBuf,
-
-        /// Explicit capture format override (pcap, pcapng, tsv); auto-detected if omitted
-        #[arg(long)]
-        format: Option<String>,
-
-        /// AfterImage feature mode: compat (20*L; default 100-dim) or paper (23*L; default 115-dim)
-        #[arg(long, default_value = "compat")]
-        mode: String,
-
-        /// Comma-separated custom AfterImage decay factors λ (default: 5,3,1,0.1,0.01)
-        #[arg(long)]
-        lambdas: Option<String>,
-
-        /// Hard global entry cap across all AfterImage sub-tables
-        #[arg(long)]
-        max_entries: Option<usize>,
-
-        /// Evict expired / lowest-weight AfterImage records when capacity is reached
-        #[arg(long)]
-        evict_on_full: bool,
+        #[command(flatten)]
+        common: CommonInputArgs,
 
         /// Output CSV file path (writes to stdout if omitted)
         #[arg(short, long)]
         output: Option<PathBuf>,
-
-        /// Maximum number of packets to extract (default: all)
-        #[arg(short, long)]
-        limit: Option<usize>,
 
         /// Omit the header row
         #[arg(long)]
@@ -375,20 +372,6 @@ where
     }
 }
 
-fn open_cli_source<'a>(
-    input: &Path,
-    format: Option<CaptureFormat>,
-    stdin: &'a mut dyn Read,
-) -> crate::Result<PacketSource<Box<dyn BufRead + 'a>>> {
-    if input.as_os_str() == "-" {
-        let reader: Box<dyn BufRead + 'a> = Box::new(BufReader::with_capacity(128 * 1024, stdin));
-        PacketSource::from_buf_read_with_format(reader, format, None)
-    } else {
-        let reader: Box<dyn BufRead + 'a> = Box::new(open_buffered_file(input)?);
-        PacketSource::from_buf_read_with_format(reader, format, Some(input))
-    }
-}
-
 fn run(
     cli: Cli,
     stdin: &mut dyn Read,
@@ -399,11 +382,8 @@ fn run(
     match cli.command {
         Commands::Run(run_args) => {
             let RunArgs {
-                input,
-                format,
-                mode,
+                common,
                 output,
-                limit,
                 max_ae,
                 fm_grace,
                 ad_grace,
@@ -413,13 +393,10 @@ fn run(
                 learning_rate,
                 hidden_ratio,
                 seed,
-                lambdas,
-                max_entries,
                 host_limit,
                 session_limit,
                 cleanup_interval,
                 cutoff_weight,
-                evict_on_full,
                 threshold,
                 beta,
                 alpha,
@@ -467,12 +444,14 @@ fn run(
             }
 
             let parsed_alert_format = AlertFormat::parse(&alert_format)?;
-            let parsed_lambdas = parse_lambdas_arg(lambdas.as_deref())?;
-            let feature_mode = AfterImageMode::parse(&mode)?;
-            let parsed_format = match format.as_deref() {
-                Some(f) => Some(CaptureFormat::parse(f)?),
-                None => None,
-            };
+            let (parsed_format, feature_mode, parsed_lambdas) = common.parse_common()?;
+            let CommonInputArgs {
+                input,
+                limit,
+                max_entries,
+                evict_on_full,
+                ..
+            } = common;
 
             let config = KitsuneConfig {
                 limit,
@@ -533,7 +512,7 @@ fn run(
                 quiet,
             };
 
-            let source = open_cli_source(&input, parsed_format, stdin)?;
+            let source = open_path_or_stream(&input, parsed_format, || stdin)?;
             #[cfg(feature = "serde")]
             let mut kitsune = match (preloaded_state, preloaded_model) {
                 (Some(snap), _) => {
@@ -561,22 +540,18 @@ fn run(
         }
 
         Commands::Extract {
-            input,
-            format,
-            mode,
-            lambdas,
-            max_entries,
-            evict_on_full,
+            common,
             output,
-            limit,
             no_header,
         } => {
-            let feature_mode = AfterImageMode::parse(&mode)?;
-            let parsed_lambdas = parse_lambdas_arg(lambdas.as_deref())?;
-            let parsed_format = match format.as_deref() {
-                Some(f) => Some(CaptureFormat::parse(f)?),
-                None => None,
-            };
+            let (parsed_format, feature_mode, parsed_lambdas) = common.parse_common()?;
+            let CommonInputArgs {
+                input,
+                limit,
+                max_entries,
+                evict_on_full,
+                ..
+            } = common;
             let config = KitsuneConfig {
                 limit,
                 lambdas: parsed_lambdas,
@@ -586,7 +561,7 @@ fn run(
                 ..Default::default()
             };
             let nstat = config.build_net_stat()?;
-            let source = open_cli_source(&input, parsed_format, stdin)?;
+            let source = open_path_or_stream(&input, parsed_format, || stdin)?;
             let mut fe = FeatureExtractor::from_source(source, limit, nstat);
             write_extracted_features(&mut fe, output, no_header, stdout, check_interrupt)
         }

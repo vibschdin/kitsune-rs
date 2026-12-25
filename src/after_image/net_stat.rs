@@ -46,10 +46,12 @@ pub struct NetStat {
     key_buf2: String,
 }
 
+pub(crate) const DEFAULT_CUTOFF_WEIGHT: f64 = 1e-3;
+
 #[cfg(feature = "serde")]
 #[inline]
-fn default_cutoff_weight() -> f64 {
-    1e-3
+pub(crate) fn default_cutoff_weight() -> f64 {
+    DEFAULT_CUTOFF_WEIGHT
 }
 
 impl Default for NetStat {
@@ -108,7 +110,7 @@ impl NetStat {
             mac_host_limit,
             max_entries: None,
             cleanup_interval: None,
-            cutoff_weight: 1e-3,
+            cutoff_weight: DEFAULT_CUTOFF_WEIGHT,
             packets_seen: 0,
             ht_jit: IncStatDB::new_unchecked(jit_limit, None),
             ht_mi: IncStatDB::new_unchecked(mac_host_limit, None),
@@ -461,6 +463,20 @@ impl NetStat {
             }
         }
 
+        // 1. MAC.IP: srcMAC + srcIP (3 * L) — single hash lookup across all λ (shared by Compat & Paper)
+        self.key_buf1.clear();
+        self.key_buf1.push_str(src_mac);
+        self.key_buf1.push_str(src_ip);
+        self.ht_mi.update_get_1d_stats_multi(
+            &self.key_buf1,
+            timestamp,
+            datagram_size,
+            &self.lambdas,
+            &self.lambda_bits,
+            false,
+            &mut out[0..3 * l_len],
+        )?;
+
         if self.mode == AfterImageMode::Paper {
             let has_socket = explicit_has_socket.unwrap_or_else(|| {
                 !src_protocol.is_empty()
@@ -469,7 +485,6 @@ impl NetStat {
                     && src_protocol != "icmp"
             });
             return self.update_get_stats_paper(
-                src_mac,
                 src_ip,
                 src_protocol,
                 dst_ip,
@@ -481,24 +496,9 @@ impl NetStat {
             );
         }
 
-        let mi_offset = 0;
         let hh_offset = 3 * l_len;
         let jit_offset = 10 * l_len;
         let hphp_offset = 13 * l_len;
-
-        // 1. MAC.IP: srcMAC + srcIP (3 * L) — single hash lookup across all λ
-        self.key_buf1.clear();
-        self.key_buf1.push_str(src_mac);
-        self.key_buf1.push_str(src_ip);
-        self.ht_mi.update_get_1d_stats_multi(
-            &self.key_buf1,
-            timestamp,
-            datagram_size,
-            &self.lambdas,
-            &self.lambda_bits,
-            false,
-            &mut out[mi_offset..mi_offset + 3 * l_len],
-        )?;
 
         // 2. Host-Host BW: srcIP <-> dstIP (7 * L)
         self.ht_h.update_get_1d2d_stats_multi(
@@ -562,7 +562,6 @@ impl NetStat {
     #[allow(clippy::too_many_arguments)]
     fn update_get_stats_paper(
         &mut self,
-        src_mac: &str,
         src_ip: &str,
         src_protocol: &str,
         dst_ip: &str,
@@ -573,25 +572,10 @@ impl NetStat {
         out: &mut [f64],
     ) -> Result<()> {
         let l_len = self.lambdas.len();
-        let mi_offset = 0;
         let h_offset = 3 * l_len;
         let hh_offset = 6 * l_len;
         let jit_offset = 13 * l_len;
         let hphp_offset = 16 * l_len;
-
-        // 1. MI: SrcMAC-IP (3 * L)
-        self.key_buf1.clear();
-        self.key_buf1.push_str(src_mac);
-        self.key_buf1.push_str(src_ip);
-        self.ht_mi.update_get_1d_stats_multi(
-            &self.key_buf1,
-            timestamp,
-            datagram_size,
-            &self.lambdas,
-            &self.lambda_bits,
-            false,
-            &mut out[mi_offset..mi_offset + 3 * l_len],
-        )?;
 
         // 2. H: SrcIP outbound (3 * L, Paper Table II)
         self.ht_src.update_get_1d_stats_multi(

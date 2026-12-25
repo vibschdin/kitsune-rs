@@ -751,7 +751,7 @@ impl IncStatDB {
         if self.total_entries < self.limit {
             return Ok(());
         }
-        if self.limit > 0 {
+        if self.limit > 0 && (self.evict_on_full || self.cutoff_weight.is_some()) {
             loop {
                 let before = self.total_entries;
                 if self.stats.len() <= 256 {
