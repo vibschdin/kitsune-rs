@@ -20,7 +20,7 @@ A high-performance, pure-Rust implementation of **[Kitsune](https://github.com/y
 
 - **Rust Crate (`kitsune-rs`)**: Embed online network anomaly detection directly into Rust services, network probes, and edge gateways with zero `unsafe` code and zero C library dependencies.
 - **Python Package (`kitsune_rs`)**: Built with PyO3 and `rust-numpy` — drop-in compatible with `ymirsky/Kitsune-py`, plus GIL-free batch processing (`process_all()`, `process_batch()`).
-- **Standalone CLI (`kitsune`)**: Inspect `.pcap`, `.pcapng`, `.tsv`, or live `stdin` (`-`) captures from the terminal with adaptive thresholding (`--beta`, `--alpha`), model persistence (`--save-model` / `--load-model`), and feature export to CSV.
+- **Standalone CLI (`kitsune`)**: Inspect `.pcap`, `.pcapng`, `.tsv`, or live `stdin` (`-`) captures from the terminal with adaptive thresholding (`--beta`, `--alpha`), model & warm-state persistence (`--save-model` / `--load-model`, `--save-state` / `--load-state`), and feature export to CSV.
 
 ---
 
@@ -143,6 +143,18 @@ cargo install kitsune-rs
 
 ## Quick Start
 
+### Sample & NDSS'18 Datasets
+
+All examples below use the official **Mirai Botnet** capture bundled with `ymirsky/Kitsune-py` (`764,137` packets, `62.9 MB` uncompressed; attack onset at packet `#121,621`):
+
+```bash
+curl -LO https://github.com/ymirsky/Kitsune-py/raw/master/mirai.zip && unzip mirai.zip
+```
+
+The complete suite of 9 labeled NDSS'18 Kitsune attack datasets (original `.pcap` captures, extracted features, and per-packet labels) is available on the [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/516/kitsune+network+attack+dataset) and [Kaggle](https://www.kaggle.com/datasets/ymirsky/network-attack-dataset-kitsune).
+
+> **Grace periods & key parameters:** Kitsune is unsupervised and must be trained on **normal (benign) traffic** during the initial grace periods (`fm_grace_period` learns the feature clusters; `ad_grace_period` trains the autoencoder ensemble). During these periods `process()` / `proc_next_packet()` returns `0.0`; matching `Kitsune-py`'s `n_trained <= FM + AD` boundary, execution scores begin at packet index `fm_grace + ad_grace + 1` (`55,001` in the examples below). Smaller `max_autoencoder_size` (`m`, default `10`) trains and executes exponentially faster with a modest trade-off in detection accuracy.
+
 ### 1. Python Usage
 
 > Try it interactively in your browser (Mirai 764k packets end-to-end, NDSS'18 metrics & plots): [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vibschdin/kitsune-rs/blob/main/examples/quickstart.ipynb)
@@ -153,7 +165,7 @@ cargo install kitsune-rs
 
 ```python
 import numpy as np
-from kitsune_rs import Kitsune
+from kitsune_rs import KitNET, Kitsune
 
 k = Kitsune(
     "mirai.pcap",  # .pcap, .pcapng, or .tsv (no tshark/scapy required)
@@ -161,14 +173,26 @@ k = Kitsune(
     max_autoencoder_size=10,
     fm_grace_period=5_000,
     ad_grace_period=50_000,
+    mode="paper",  # "compat" (default, 100-dim) or "paper" (NDSS'18 115-dim, fastest)
 )
 
 rmses = k.process_all()  # 1D numpy.ndarray of float64 RMSE scores
 exec_scores = rmses[55_001:]  # skip fm_grace + ad_grace + 1 grace-period packets
-print(f"Processed {len(rmses):,} packets | max RMSE = {np.max(exec_scores):.4f}")
+cutoff = k.threshold_for_alpha(0.001)  # online log-normal cutoff (or k.threshold_phi(1.0))
+print(
+    f"Processed {len(rmses):,} packets | max RMSE = {np.max(exec_scores):.4f} | "
+    f"cutoff(α=1e-3) = {cutoff:.4f}"
+)
 
-# Save the trained KitNET model to JSON for later inference
+# Persist trained weights only vs. full warm-restart state (KitNET + NetStat)
 k.save_model("kitnet_mirai.json")
+k.save_state("kitsune_state.json")
+
+# Reload on a subsequent capture:
+# - model-only (cold-starts NetStat statistics):
+k_cold = Kitsune("next.pcap", mode="paper", model=KitNET.load("kitnet_mirai.json"))
+# - warm state (restores both KitNET and live NetStat tables to avoid cold-start false positives):
+k_warm = Kitsune.from_state("next.pcap", "kitsune_state.json")
 ```
 
 #### Drop-in `Kitsune-py` Compatibility Mode
@@ -217,7 +241,7 @@ single_score = detector.execute(X_stream[-1])
 ### 2. Rust Usage
 
 ```rust
-use kitsune_rs::{Kitsune, KitsuneConfig};
+use kitsune_rs::{AfterImageMode, Kitsune, KitsuneConfig, KitsuneSnapshot};
 
 fn main() -> kitsune_rs::Result<()> {
     let config = KitsuneConfig {
@@ -227,26 +251,39 @@ fn main() -> kitsune_rs::Result<()> {
         ad_grace_period: 50_000,
         learning_rate: 0.1,
         hidden_ratio: 0.75,
+        feature_mode: AfterImageMode::Paper, // or AfterImageMode::Compat (default)
         ..Default::default()
     };
 
     let mut kitsune = Kitsune::from_path("mirai.pcap", config)?;
 
-    while let Some((pkt_idx, rmse, pkt)) = kitsune.proc_next_packet_with_meta()? {
-        if rmse >= 1.0 {
+    while let Some(rmse) = kitsune.proc_next_packet()? {
+        if kitsune.anom_detector().is_anomaly_phi(rmse, 1.5) {
+            let pkt = kitsune.feature_extractor().last_packet();
             println!(
-                "[ALERT] pkt #{pkt_idx}: {}:{} -> {}:{} | RMSE = {rmse:.6}",
-                pkt.src_ip, pkt.src_proto, pkt.dst_ip, pkt.dst_proto
+                "[ALERT] pkt #{}: {}:{} -> {}:{} | RMSE = {rmse:.6}",
+                kitsune.packets_processed(),
+                pkt.src_ip,
+                pkt.src_proto,
+                pkt.dst_ip,
+                pkt.dst_proto
             );
         }
     }
 
-    // Serialize trained KitNET model to JSON (`serde` feature, enabled by default)
-    let model_json = kitsune.anom_detector().to_json()?;
-    std::fs::write("kitnet_model.json", model_json)?;
+    // Save weights only (`KitNET::to_json`) or a full warm-restart snapshot (`KitNET` + `NetStat`)
+    std::fs::write("kitnet_model.json", kitsune.anom_detector().to_json()?)?;
+    std::fs::write("kitsune_state.json", kitsune.snapshot().to_json()?)?;
+
+    // Resume on a new capture without cold-start false positives:
+    let snap = KitsuneSnapshot::from_json(&std::fs::read_to_string("kitsune_state.json")?)?;
+    let mut resumed = Kitsune::from_path_with_snapshot("next.pcap", snap, None)?;
+    let _next_scores = resumed.process_all()?;
     Ok(())
 }
 ```
+
+> **Model vs. Warm State:** `save_model` / `KitNET::to_json` saves only the trained autoencoder weights (AfterImage `NetStat` starts empty on reload), whereas `save_state` / `KitsuneSnapshot` persists both `KitNET` and live `NetStat` stream tables for seamless warm restarts across split captures or gateway restarts.
 
 ---
 
@@ -276,7 +313,16 @@ tcpdump -i eth0 -w - -U | kitsune run - --load-state kitsune_state.json --beta 1
 kitsune extract mirai.pcap --mode paper --limit 10000 --output features.csv
 ```
 
-> **Feature mode recommendation:** Use `--mode compat` (default; `20×L` features, 100-dim with the default 5 λ) for exact 1:1 numerical parity with `Kitsune-py`; use `--mode paper` (`23×L` features, 115-dim with the default 5 λ) for the strict NDSS'18 formulation, clamped `pcc`, and highest throughput under scan/flood workloads. For `--mode paper`, prefer direct `.pcap`/`.pcapng` input over legacy 19-column `tshark` `.tsv` exports (which omit `icmpv6.type` for ICMPv6 error packets).
+> **Feature mode recommendation:** Use `--mode compat` (default; `20×L` features, 100-dim with the default 5 λ) for exact 1:1 numerical parity with `Kitsune-py`; use `--mode paper` (`23×L` features, 115-dim with the default 5 λ) for the strict NDSS'18 formulation, clamped `pcc`, and highest throughput under scan/flood workloads. For `--mode paper`, prefer direct `.pcap`/`.pcapng` input over legacy 19-column `tshark` `.tsv` exports (which omit `icmpv6.type` for ICMPv6 error packets). When installed via Python, the identical CLI is also invocable via `python -m kitsune_rs`; run `kitsune run --help` or `kitsune extract --help` for all flags.
+
+---
+
+## Documentation & Examples
+
+- **[User & Reference Guide (`docs/guide.md`)](https://github.com/vibschdin/kitsune-rs/blob/main/docs/guide.md)**: Deep-dive reference covering `compat` vs. `paper` feature groups, adaptive thresholding (`φ·β` & online `LogNormalCalibrator`), contamination-guarded training, anti-DoS eviction tuning, `Kitsune-py` migration & compatibility notes, CLI CSV/JSONL schemas, supported protocols, and Rust Cargo feature flags.
+- **[`examples/quickstart.ipynb`](https://github.com/vibschdin/kitsune-rs/blob/main/examples/quickstart.ipynb)**: End-to-end Mirai notebook with NDSS'18 metrics and plots (runnable in Google Colab).
+- **[`examples/evaluate_metrics.py`](https://github.com/vibschdin/kitsune-rs/blob/main/examples/evaluate_metrics.py)**: NumPy-only script computing NDSS'18 `ROC-AUC`, `EER`, `TPR@FPR=0`, and `TPR@FPR=0.001` across feature modes (`uv run --no-sync examples/evaluate_metrics.py mirai.pcap --attack-start 121621`).
+- **[`examples/detect_pcap.rs`](https://github.com/vibschdin/kitsune-rs/blob/main/examples/detect_pcap.rs)**: Minimal Rust capture-scanning example (`cargo run --release --example detect_pcap -- mirai.pcap`).
 
 ---
 
