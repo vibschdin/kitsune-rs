@@ -93,7 +93,10 @@ pub struct KitsuneConfig {
     pub limit: Option<usize>,
     /// Maximum number of visible inputs for any member autoencoder in the ensemble layer (`m`, default: `10`).
     pub max_autoencoder_size: usize,
-    /// Number of instances used to learn the feature mapping (`None` = equal to `ad_grace_period`).
+    /// Number of instances used to learn the feature mapping.
+    ///
+    /// When `None`, defaults to `ad_grace_period` if `feature_map` is `None`,
+    /// or `0` if a pre-computed `feature_map` is supplied.
     pub fm_grace_period: Option<usize>,
     /// Number of instances used to train the anomaly detector ensemble (default: `10_000`).
     pub ad_grace_period: usize,
@@ -132,13 +135,14 @@ pub struct KitsuneConfig {
     /// Optional periodic decayed-record cleanup interval in packets (`None` = disabled).
     #[cfg_attr(feature = "serde", serde(default))]
     pub cleanup_interval: Option<usize>,
-    /// Decayed weight threshold below which records are reclaimed during cleanup (default: `1e-3`).
+    /// Decayed weight threshold at or below which records are reclaimed during cleanup (default: `1e-3`).
     #[cfg_attr(
         feature = "serde",
         serde(default = "crate::after_image::net_stat::default_cutoff_weight")
     )]
     pub cutoff_weight: f64,
-    /// When `true`, evict expired / lowest-weight records instead of returning an error when full.
+    /// When `true`, evict expired / lowest-weight records (`O(1)` clock-sampled on large tables)
+    /// instead of returning an error when full.
     #[cfg_attr(feature = "serde", serde(default))]
     pub evict_on_full: bool,
     /// PRNG seed for deterministic weight initialization (default: `1234`).
@@ -292,6 +296,9 @@ impl Kitsune<BufReader<File>> {
 
     /// Opens a `.pcap`, `.pcapng`, or `.tsv` file using a pre-trained [`KitNET`] model
     /// (for direct inference / scoring without retraining).
+    ///
+    /// `config` supplies `limit` and AfterImage [`NetStat`] settings; `KitNET` hyperparameters
+    /// are taken from `model`.
     pub fn from_path_with_model<P: AsRef<Path>>(
         path: P,
         model: KitNET,
@@ -325,6 +332,9 @@ impl<'a> Kitsune<Cursor<&'a [u8]>> {
     }
 
     /// Creates an in-memory `Kitsune` pipeline over a byte slice using a pre-trained [`KitNET`] model.
+    ///
+    /// `config` supplies `limit` and AfterImage [`NetStat`] settings; `KitNET` hyperparameters
+    /// are taken from `model`.
     pub fn from_bytes_with_model(
         bytes: &'a [u8],
         model: KitNET,

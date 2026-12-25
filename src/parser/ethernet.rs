@@ -13,9 +13,9 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 const LINKTYPE_NULL: u32 = 0;
 /// IEEE 802.3 Ethernet (`DLT_EN10MB`, link-layer header type `1`).
 pub(super) const LINKTYPE_ETHERNET: u32 = 1;
-/// Raw IPv4/IPv6 packets (`DLT_RAW` on OpenBSD, link-layer header type `12`).
+/// Raw IPv4/IPv6 packets (`DLT_RAW` on BSD/macOS/Linux, link-layer header type `12`).
 const LINKTYPE_RAW_ALT1: u32 = 12;
-/// Raw IPv4/IPv6 packets (`DLT_RAW` on BSD/macOS, link-layer header type `14`).
+/// Raw IPv4/IPv6 packets (`DLT_RAW` on OpenBSD, link-layer header type `14`).
 const LINKTYPE_RAW_ALT2: u32 = 14;
 /// Standard libpcap Raw IPv4/IPv6 packets (`LINKTYPE_RAW`, link-layer header type `101`).
 const LINKTYPE_RAW: u32 = 101;

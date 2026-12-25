@@ -191,7 +191,7 @@ impl IncStat {
         self.cur_var
     }
 
-    /// Current damped variance `|CF2 / w - μ²|` with floating-point cancellation guard.
+    /// Current damped variance `CF2 / w - μ²` with floating-point cancellation guard.
     ///
     /// Zeroes tiny negative/positive cancellation noise when all observations are constant
     /// (preventing spurious non-zero standard deviations that explode `pcc`).
@@ -486,7 +486,8 @@ impl IncStatDB {
 
     /// Configures automatic eviction when the table reaches `limit`:
     /// - `cutoff_weight`: if `Some(w)`, decays and removes expired entries (`weight <= w`) on full.
-    /// - `evict_on_full`: if `true` and still at `limit` after cleanup, evicts the lowest-weight entry.
+    /// - `evict_on_full`: if `true` and still at `limit` after cleanup, evicts the lowest-weight
+    ///   entry (exact sweep on small tables `<= 256` slots; `O(1)` clock-sampled on larger tables).
     pub fn set_eviction_policy(
         &mut self,
         cutoff_weight: Option<f64>,
@@ -1336,7 +1337,8 @@ impl IncStatDB {
         Ok(())
     }
 
-    /// Pulls current `[weight, mean, var_or_std]` for `id` without inserting a new observation.
+    /// Pulls current `[weight, mean, var_or_std]` for `id` without inserting a new observation,
+    /// or `[f64::NAN; 3]` if the stream is not currently tracked.
     pub fn get_1d_stats(&mut self, id: &str, lambda: f64) -> [f64; 3] {
         let lambda = self.resolve_lambda(lambda);
         match self.lookup_index(id, lambda) {
@@ -1345,7 +1347,8 @@ impl IncStatDB {
         }
     }
 
-    /// Pulls current `[cov, pcc]` between `id1` and `id2` without inserting a new observation.
+    /// Pulls current `[cov, pcc]` between `id1` and `id2` without inserting a new observation,
+    /// or `[f64::NAN; 2]` if either stream or their covariance link is not currently tracked.
     pub fn get_2d_stats(&mut self, id1: &str, id2: &str, lambda: f64) -> [f64; 2] {
         let lambda = self.resolve_lambda(lambda);
         let (Some(idx1), Some(idx2)) = (

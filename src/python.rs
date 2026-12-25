@@ -803,7 +803,7 @@ impl PyKitNET {
         Ok(PyArray1::from_vec(py, scores))
     }
 
-    /// Serializes the trained `KitNET` state to a JSON string.
+    /// Serializes the `KitNET` state to a JSON string.
     #[cfg(feature = "serde")]
     fn to_json(&self, py: Python<'_>) -> PyResult<String> {
         self.with_kitnet(py, KitNET::to_json)?.map_err(to_py_err)
@@ -974,7 +974,8 @@ impl PyIncStatDB {
             .map_err(to_py_err)
     }
 
-    /// Pulls current `[weight, mean, var_or_std]` for `id` without inserting a new observation.
+    /// Pulls current `[weight, mean, var_or_std]` for `id` without inserting a new observation
+    /// (or `[nan, nan, nan]` if untracked).
     #[pyo3(signature = (id, lambda_val = 1.0))]
     fn get_1d_stats(&mut self, id: &str, lambda_val: f64) -> [f64; 3] {
         self.inner.get_1d_stats(id, lambda_val)
@@ -987,7 +988,8 @@ impl PyIncStatDB {
         self.inner.get_1d_stats(ID, Lambda)
     }
 
-    /// Pulls current `[cov, pcc]` between `id1` and `id2` without inserting a new observation.
+    /// Pulls current `[cov, pcc]` between `id1` and `id2` without inserting a new observation
+    /// (or `[nan, nan]` if untracked).
     #[pyo3(signature = (id1, id2, lambda_val = 1.0))]
     fn get_2d_stats(&mut self, id1: &str, id2: &str, lambda_val: f64) -> [f64; 2] {
         self.inner.get_2d_stats(id1, id2, lambda_val)

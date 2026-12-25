@@ -163,7 +163,7 @@ struct RunArgs {
     #[arg(long)]
     cleanup_interval: Option<usize>,
 
-    /// Decayed weight cutoff below which old AfterImage records are reclaimed
+    /// Decayed weight cutoff at or below which old AfterImage records are reclaimed
     #[arg(long, default_value_t = 1e-3)]
     cutoff_weight: f64,
 

@@ -360,7 +360,11 @@ impl KitNET {
         self.n_executed
     }
 
-    /// Exact number of `process()` calls remaining before entering [`KitNetPhase::Executing`].
+    /// Number of accepted (non-skipped) `process()` calls remaining before entering
+    /// [`KitNetPhase::Executing`].
+    ///
+    /// When `train_threshold` and `extend_grace_on_skip` are enabled, contaminated samples
+    /// skipped during AD training do not decrement this count.
     #[inline]
     pub fn remaining_grace_packets(&self) -> usize {
         let total_train = self

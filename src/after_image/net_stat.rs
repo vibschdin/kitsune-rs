@@ -199,7 +199,8 @@ impl NetStat {
     /// When `Some(budget)` is configured (must be `>= 7`, reserving at least 1 slot per 1D table
     /// and 2 slots per 2D covariance table `HH`/`HpHp`), capacity is partitioned across the
     /// active sub-tables so that [`total_entries`](Self::total_entries) is guaranteed never to
-    /// exceed `budget` even under random-IP / random-port flood attacks.
+    /// exceed `budget` even under random-IP / random-port flood attacks. If `evict_on_full` is
+    /// enabled and any table already exceeds its new cap, excess entries are evicted immediately.
     /// Passing `None` restores the `host_limit` / `host_simplex_limit`-derived limits.
     pub fn set_max_entries(&mut self, max_entries: Option<usize>) -> Result<()> {
         if let Some(budget) = max_entries {
@@ -327,8 +328,10 @@ impl NetStat {
     /// - `cleanup_interval`: if `Some(n)` (`n > 0`), runs [`clean_old_records`](Self::clean_old_records)
     ///   every `n` packets.
     /// - `cutoff_weight`: records whose decayed weight falls to `<= cutoff_weight` are deleted.
-    /// - `evict_on_full`: when `true`, hitting a table's capacity limit triggers cleanup and
-    ///   (if still full) evicts the lowest-weight entry instead of returning [`KitsuneError::CapacityExceeded`].
+    /// - `evict_on_full`: when `true`, immediately trims any tables currently over their limit,
+    ///   and on subsequent full conditions triggers cleanup and (if still full) evicts a
+    ///   lowest-weight entry (exact sweep on small tables, `O(1)` clock-sampled on large tables)
+    ///   instead of returning [`KitsuneError::CapacityExceeded`].
     pub fn set_eviction(
         &mut self,
         cleanup_interval: Option<usize>,

@@ -263,7 +263,7 @@ class NetStat:
     def load(path: PathLike) -> NetStat: ...
     def update_get_stats(
         self,
-        ip_type: float | None,
+        ip_type: Any,
         src_mac: str,
         dst_mac: str,
         src_ip: str,
@@ -275,7 +275,7 @@ class NetStat:
     ) -> NDArray[np.float64]: ...
     def updateGetStats(
         self,
-        ip_type: float | None,
+        ip_type: Any,
         src_mac: str,
         dst_mac: str,
         src_ip: str,
