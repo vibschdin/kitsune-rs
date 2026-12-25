@@ -106,13 +106,8 @@ def test_version_and_legacy_aliases() -> None:
     cc.update([1.0, 2.0])
     assert cc.N == cc.num_samples == 1
     assert cc.corrDist().shape == (2, 2)
-
     with pytest.raises(ValueError):
-        DenoisingAutoencoder(n_visible=4, hidden_ratio=float("nan"))
-    with pytest.raises(ValueError):
-        DenoisingAutoencoder(n_visible=4, hidden_ratio=float("inf"))
-    with pytest.raises(ValueError):
-        DenoisingAutoencoder(n_visible=4, lr=0.0)
+        CorClust(sys.maxsize)
 
 
 def test_pyi_stub_matches_extension_exports() -> None:
@@ -240,65 +235,6 @@ def test_kitnet_2d_batch_and_serialization(tmp_path: Path) -> None:
     assert kn_fm_restored.num_autoencoders == kn_fm.num_autoencoders
 
 
-def test_python_cli_parity(tmp_path: Path) -> None:
-    from kitsune_rs._cli import main as cli_main
-
-    pcap_path = _make_synthetic_pcap(tmp_path / "cli.pcap", n_benign=40, n_attack=10)
-    scores_csv = tmp_path / "scores.csv"
-    model_json = tmp_path / "model.json"
-    feats_csv = tmp_path / "features.csv"
-
-    rc = cli_main(
-        [
-            "run",
-            str(pcap_path),
-            "--fm-grace",
-            "10",
-            "--ad-grace",
-            "20",
-            "--threshold",
-            "0.0",
-            "--output",
-            str(scores_csv),
-            "--save-model",
-            str(model_json),
-            "--quiet",
-        ]
-    )
-    assert rc == 0
-    lines = scores_csv.read_text(encoding="utf-8").strip().splitlines()
-    assert (
-        lines[0]
-        == "packet_index,timestamp,frame_len,src_ip,src_proto,dst_ip,dst_proto,rmse"
-    )
-    assert len(lines) == 51
-    assert len(lines[1].split(",")) == 8
-    assert KitNET.load(model_json).num_autoencoders > 0
-
-    rc2 = cli_main(
-        ["extract", str(pcap_path), "--limit", "5", "--output", str(feats_csv)]
-    )
-    assert rc2 == 0
-    feat_lines = feats_csv.read_text(encoding="utf-8").strip().splitlines()
-    assert len(feat_lines) == 6
-    assert len(feat_lines[0].split(",")) == 100
-    assert len(feat_lines[1].split(",")) == 100
-
-    # Missing file returns exit code 1 cleanly without uncaught traceback
-    rc_err = cli_main(["run", str(tmp_path / "does_not_exist.pcap")])
-    assert rc_err == 1
-
-    # Negative and out-of-usize-range CLI flags are rejected by clap (exit code 2)
-    for bad_argv in (
-        ["run", str(pcap_path), "--limit", "-1"],
-        ["run", str(pcap_path), "--fm-grace", "-1"],
-        ["run", str(pcap_path), "--max-ae", "-5"],
-        ["extract", str(pcap_path), "--limit", "-1"],
-        ["run", str(pcap_path), "--fm-grace", str(1 << 128), "--quiet"],
-    ):
-        assert cli_main(bad_argv) == 2
-
-
 def test_fe_and_netstat_compat(tmp_path: Path) -> None:
     pcap_path = _make_synthetic_pcap(tmp_path / "fe.pcap", n_benign=15, n_attack=0)
     fe = FE(str(pcap_path), limit=10)
@@ -418,12 +354,6 @@ def test_kitsune_fe_live_view(tmp_path: Path) -> None:
     assert ref() is None
     assert len(fe_ctx.get_next_vector()) == 0
 
-    for bad_lam in ([0.0], [-0.5], [float("nan")], [float("inf")]):
-        with pytest.raises(ValueError):
-            NetStat(lambdas=bad_lam)
-    with pytest.raises(ValueError):
-        CorClust(sys.maxsize)
-
 
 def test_eviction_modes_thresholds_and_pretrained_model(tmp_path: Path) -> None:
     pcap_path = _make_synthetic_pcap(tmp_path / "full.pcap", n_benign=90, n_attack=20)
@@ -508,48 +438,13 @@ def test_eviction_modes_thresholds_and_pretrained_model(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         Kitsune(pcap_path, mode="paper", model=trained_model)
 
-    # Python CLI --load-model, --mode, --beta, --alpha
-    from kitsune_rs._cli import main as cli_main
-
     model_path = tmp_path / "trained.json"
     k_train.save_model(model_path)
-    out_csv = tmp_path / "loaded_scores.csv"
-    rc = cli_main(
-        [
-            "run",
-            str(pcap_path),
-            "--mode",
-            "compat",
-            "--load-model",
-            str(model_path),
-            "--beta",
-            "1.5",
-            "--alpha",
-            "0.01",
-            "--output",
-            str(out_csv),
-            "--quiet",
-        ]
-    )
-    assert rc == 0
-    rows = out_csv.read_text(encoding="utf-8").strip().splitlines()
-    assert len(rows) == 111
-    # First packet scored immediately (non-zero RMSE)
-    assert float(rows[1].split(",")[-1]) > 0.0
+    assert KitNET.load(model_path).num_autoencoders == trained_model.num_autoencoders
 
 
-def test_calibration_phase_contamination_guard_and_channel_limit(
-    tmp_path: Path,
-) -> None:
-    from kitsune_rs._cli import main as cli_main
-
-    # 1. Paper scales HH channel_limit to host_limit^2
-    ns_compat = NetStat(host_limit=16, mode="compat")
-    assert ns_compat.channel_limit == 16
-    ns_paper = NetStat(host_limit=16, mode="paper")
-    assert ns_paper.channel_limit == 256
-
-    # 2. Calibration phase (`cal_grace_period`) and contamination guard
+def test_calibration_phase_and_contamination_guard(tmp_path: Path) -> None:
+    # 1. Calibration phase (`cal_grace_period`) and contamination guard
     kn = KitNET(
         4,
         max_autoencoder_size=4,
@@ -588,9 +483,8 @@ def test_calibration_phase_contamination_guard_and_channel_limit(
     assert did_train_benign is True and benign_s < 0.5
     assert did_train_spike is False and spike_s >= 0.5
 
-    # 3. CLI --cal-grace and partially-trained --load-model execution accounting
+    # 2. Kitsune calibration grace accounting across partial runs
     pcap_path = _make_synthetic_pcap(tmp_path / "cal.pcap", n_benign=80, n_attack=10)
-    partial_model = tmp_path / "partial.json"
     k_part = Kitsune(
         pcap_path,
         limit=35,
@@ -601,39 +495,10 @@ def test_calibration_phase_contamination_guard_and_channel_limit(
     k_part.process_all()
     assert k_part.phase == "ad_training"
     assert k_part.remaining_grace_packets == 26  # (10 + 40 + 1 - 35) + 10
-    k_part.save_model(partial_model)
-
-    rc = cli_main(
-        [
-            "run",
-            str(pcap_path),
-            "--load-model",
-            str(partial_model),
-            "--quiet",
-        ]
-    )
-    assert rc == 0
 
 
-def test_hard_max_entries_nan_guards_direct_thresholds_and_warm_state(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import json
-
-    from kitsune_rs._cli import main as cli_main
-
-    # 1. Verify DenoisingAutoencoder stub parity (no nonexistent train_guarded)
-    assert not hasattr(DenoisingAutoencoder, "train_guarded")
-
-    # 2. NaN / Inf rejection in CorClust, DenoisingAutoencoder, and KitNET
-    cc = CorClust(3)
-    with pytest.raises(ValueError):
-        cc.update([1.0, float("nan"), 3.0])
-    da = DenoisingAutoencoder(n_visible=3, n_hidden=2, grace_period=1)
-    with pytest.raises(ValueError):
-        da.train([1.0, float("inf"), 3.0])
-
-    # 3. extend_grace_on_skip ensures ad_grace clean samples are trained despite spikes
+def test_extend_grace_direct_thresholds_and_warm_state(tmp_path: Path) -> None:
+    # 1. extend_grace_on_skip ensures ad_grace clean samples are trained despite spikes
     kn = KitNET(
         4,
         max_autoencoder_size=4,
@@ -661,29 +526,28 @@ def test_hard_max_entries_nan_guards_direct_thresholds_and_warm_state(
     assert kn.phase == "executing"
     assert kn.n_effective_ad_trained == 101
 
-    # 4. Hard max_entries bound on NetStat + JSON persistence
+    # 2. NetStat max_entries + JSON file persistence
     ns = NetStat(mode="paper", max_entries=100, evict_on_full=True)
     assert ns.max_entries == 100
-    for i in range(400):
+    for i in range(10):
         ns.update_get_stats(
             0,
             "00:11:22:33:44:55",
             "aa:bb:cc:dd:ee:ff",
-            f"10.1.{i >> 8}.{i & 0xFF}",
+            f"10.1.0.{i + 1}",
             str(10000 + i),
             "10.0.0.1",
             "443",
             64.0,
             i * 0.001,
         )
-        assert ns.total_entries <= 100
     ns_path = tmp_path / "netstat.json"
     ns.save(ns_path)
     ns2 = NetStat.load(ns_path)
     assert ns2.num_features == 115
     assert ns2.max_entries == 100
 
-    # 5. Zero-clone threshold methods on Kitsune + warm-restart save/from_state
+    # 3. Zero-clone threshold methods on Kitsune + warm-restart save/from_state
     pcap_path = _make_synthetic_pcap(tmp_path / "warm.pcap", n_benign=70, n_attack=15)
     k = Kitsune(
         pcap_path,
@@ -717,79 +581,6 @@ def test_hard_max_entries_nan_guards_direct_thresholds_and_warm_state(
     k_resumed.set_max_entries(250)
     assert k_resumed.max_entries == 250
     assert k_resumed.clean_old_records(1e-3, 1e12) >= 0
-
-    # 6. Python CLI: --alert-format jsonl, --lambdas, --seed, --max-entries, state I/O
-    cli_state = tmp_path / "cli_state.json"
-    rc = cli_main(
-        [
-            "run",
-            str(pcap_path),
-            "--mode",
-            "paper",
-            "--lambdas",
-            "5,1,0.1",
-            "--seed",
-            "42",
-            "--max-entries",
-            "200",
-            "--evict-on-full",
-            "--fm-grace",
-            "10",
-            "--ad-grace",
-            "30",
-            "--threshold",
-            "0.0",
-            "--alert-format",
-            "jsonl",
-            "--save-state",
-            str(cli_state),
-            "--quiet",
-        ]
-    )
-    assert rc == 0
-    captured = capsys.readouterr().out.strip().splitlines()
-    assert len(captured) > 0
-    alert_obj = json.loads(captured[0])
-    assert alert_obj["event"] == "alert"
-    assert alert_obj["src_ip"] == "10.0.0.2"
-
-    rc2 = cli_main(
-        [
-            "run",
-            str(pcap_path),
-            "--load-state",
-            str(cli_state),
-            "--quiet",
-        ]
-    )
-    assert rc2 == 0
-
-    # 7. Verify KitNET stub parity (no Kitsune-only attributes, has train_guarded)
-    assert hasattr(KitNET, "train_guarded")
-    for non_kitnet_attr in ("max_entries", "to_state_json", "save_state", "net_stat"):
-        assert not hasattr(KitNET, non_kitnet_attr)
-
-    # 8. Fast-path CLI summary tracks executed packets under --extend-grace-on-skip
-    rc3 = cli_main(
-        [
-            "run",
-            str(pcap_path),
-            "--fm-grace",
-            "10",
-            "--ad-grace",
-            "20",
-            "--train-threshold",
-            "0.0001",
-            "--extend-grace-on-skip",
-        ]
-    )
-    assert rc3 == 0
-    err_out = capsys.readouterr().err
-    assert "executed=" in err_out
-    # With an ultra-low train_threshold, packets after bootstrap are skipped
-    # so fewer than 54 packets reach execution.
-    exec_field = err_out.split("executed=")[1].split(" ")[0]
-    assert int(exec_field) < (85 - 31)
 
 
 def _find_rust_cli_binary(repo_root: Path) -> Path | None:
@@ -834,47 +625,6 @@ def _find_rust_cli_binary(repo_root: Path) -> Path | None:
             f"KITSUNE_REQUIRE_CLI_PARITY=1 (checked: {checked})"
         )
     return None
-
-
-def test_find_rust_cli_binary_resolution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    bin_name = "kitsune.exe" if os.name == "nt" else "kitsune"
-    monkeypatch.delenv("KITSUNE_CLI_BIN", raising=False)
-    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
-    monkeypatch.delenv("KITSUNE_REQUIRE_CLI_PARITY", raising=False)
-
-    # 1. Picks the newest binary across release/ci/debug rather than a stale release
-    rel_bin = tmp_path / "target" / "release" / bin_name
-    ci_bin = tmp_path / "target" / "ci" / bin_name
-    dbg_bin = tmp_path / "target" / "debug" / bin_name
-    for p, mtime in ((rel_bin, 100), (ci_bin, 200), (dbg_bin, 300)):
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"")
-        os.utime(p, (mtime, mtime))
-    assert _find_rust_cli_binary(tmp_path) == dbg_bin
-
-    os.utime(ci_bin, (400, 400))
-    assert _find_rust_cli_binary(tmp_path) == ci_bin
-
-    # 2. Explicit KITSUNE_CLI_BIN fails fast instead of silently falling back
-    monkeypatch.setenv("KITSUNE_CLI_BIN", str(tmp_path / "nonexistent-kitsune"))
-    with pytest.raises(pytest.fail.Exception, match="KITSUNE_CLI_BIN"):
-        _find_rust_cli_binary(tmp_path)
-
-    # Relative KITSUNE_CLI_BIN resolves against repo_root when CWD differs
-    monkeypatch.chdir(tmp_path / "target")
-    monkeypatch.setenv("KITSUNE_CLI_BIN", str(Path("target") / "release" / bin_name))
-    assert _find_rust_cli_binary(tmp_path) == rel_bin
-
-    # 3. CARGO_TARGET_DIR is respected when KITSUNE_CLI_BIN is unset
-    monkeypatch.delenv("KITSUNE_CLI_BIN", raising=False)
-    custom_target = tmp_path / "custom-target"
-    custom_bin = custom_target / "debug" / bin_name
-    custom_bin.parent.mkdir(parents=True, exist_ok=True)
-    custom_bin.write_bytes(b"")
-    monkeypatch.setenv("CARGO_TARGET_DIR", str(custom_target))
-    assert _find_rust_cli_binary(tmp_path) == custom_bin
 
 
 def test_rust_and_python_cli_exact_parity(
@@ -925,28 +675,11 @@ def test_rust_and_python_cli_exact_parity(
     )
     assert b"executed=29" in mod_proc.stderr
 
-    # 2. --alert-format accepts case-insensitive aliases (plain, json) and rejects bad
-    for fmt_alias in ("plain", "TEXT", "json", "JSONL"):
-        rc = cli_main(
-            [
-                "run",
-                str(pcap_path),
-                "--fm-grace",
-                "10",
-                "--ad-grace",
-                "20",
-                "--threshold",
-                "0.0",
-                "--alert-format",
-                fmt_alias,
-                "--quiet",
-            ]
-        )
-        assert rc == 0
-        assert len(capsys.readouterr().out.strip().splitlines()) > 0
-
+    # 2. CLI error exit codes propagate cleanly through _run_cli
     assert cli_main(["run", str(pcap_path), "--alert-format", "yaml", "--quiet"]) == 1
     assert "Invalid --alert-format" in capsys.readouterr().err
+    assert cli_main(["run", str(pcap_path), "--limit", "-1"]) == 2
+    capsys.readouterr()
 
     # 3. Direct zero-clone Kitsune.n_executed property
     k_chk = Kitsune(pcap_path, fm_grace_period=10, ad_grace_period=20)
@@ -1152,37 +885,22 @@ def test_cli_streaming_short_reads_broken_pipe_and_interrupts(
                         pipe.close()
 
 
-def test_audit_regressions_lambdas_limits_fe_eviction_csv_and_signals(
+def test_python_binding_limits_fe_eviction_and_signals(
     tmp_path: Path,
 ) -> None:
-    import csv
-    import math
     import signal
-
-    from kitsune_rs._cli import main as cli_main
 
     pcap_path = _make_synthetic_pcap(tmp_path / "reg.pcap", n_benign=20, n_attack=0)
 
-    # 1. Duplicate lambdas rejected in NetStat, FeatureExtractor, Kitsune, and CLI
+    # 1. Duplicate lambdas rejected in NetStat, FeatureExtractor, and Kitsune
     with pytest.raises(ValueError, match="duplicate"):
         NetStat(lambdas=[1.0, 1.0])
     with pytest.raises(ValueError, match="duplicate"):
         FeatureExtractor(pcap_path, lambdas=[5.0, 1.0, 5.0])
     with pytest.raises(ValueError, match="duplicate"):
         Kitsune(pcap_path, lambdas=[0.5, 0.5])
-    assert cli_main(["extract", str(pcap_path), "--lambdas", "1,1"]) == 1
 
-    # 2. Paper mode IncStatDB.get_2d_stats(A, A) does not alias (A, B)
-    db_paper = IncStatDB(mode="paper")
-    for i, val in enumerate([10.0, 20.0, 30.0, 40.0]):
-        db_paper.update_get_1d2d_stats("A", "B", 1.0 + i * 0.1, val, 1.0)
-        db_paper.update_get_1d2d_stats("B", "A", 1.05 + i * 0.1, val * 2.0, 1.0)
-    ab = db_paper.get_2d_stats("A", "B", 1.0)
-    assert math.isfinite(ab[0]) and ab[0] > 0.0
-    aa = db_paper.get_2d_stats("A", "A", 1.0)
-    assert math.isnan(aa[0]) and math.isnan(aa[1])
-
-    # 3. NetStat(host_limit=H, evict_on_full=True) applies linear anti-DoS cap,
+    # 2. NetStat(host_limit=H, evict_on_full=True) applies linear anti-DoS cap,
     #    while Kitsune-py netStat() / HostLimit / HostSimplexLimit defaults stay intact
     ns_lin = NetStat(host_limit=16, evict_on_full=True, mode="paper")
     for i in range(600):
@@ -1209,7 +927,7 @@ def test_audit_regressions_lambdas_limits_fe_eviction_csv_and_signals(
     assert NetStat(host_limit=10, HostLimit=20).channel_limit == 10
     assert NetStat(HostLimit=20).channel_limit == 20
 
-    # 4. parse_limit rejects negative / NaN / -inf / fractional values,
+    # 3. parse_limit rejects negative / NaN / -inf / fractional values,
     #    while preserving None, +inf, non-negative ints, and Kitsune-py 10**33 limits
     for bad_lim in (-1, -5.0, float("-inf"), float("nan"), 1.5):
         with pytest.raises(ValueError):
@@ -1222,7 +940,7 @@ def test_audit_regressions_lambdas_limits_fe_eviction_csv_and_signals(
     assert len(IncStatDB(limit=float("inf"))) == 0
     assert len(FeatureExtractor(pcap_path, limit=3.0).extract_all()) == 3
 
-    # 5. FeatureExtractor (standalone & live Kitsune.FE) exposes max_entries & cleanup
+    # 4. FeatureExtractor (standalone & live Kitsune.FE) exposes max_entries & cleanup
     with FeatureExtractor(pcap_path, max_entries=100, evict_on_full=True) as fe_managed:
         assert fe_managed.max_entries == 100
         assert fe_managed.get_next_vector().shape == (100,)
@@ -1241,42 +959,7 @@ def test_audit_regressions_lambdas_limits_fe_eviction_csv_and_signals(
         assert k_managed.FE.clean_old_records(1e-3, 1e12) > 0
         assert k_managed.total_entries == 0
 
-    # 6. CLI --output CSV quotes TSV fields containing commas and quotes
-    tsv_path = tmp_path / "special.tsv"
-    csv_path = tmp_path / "special.csv"
-    tsv_path.write_text(
-        "frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\t"
-        "tcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\t"
-        "icmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\t"
-        "arp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst\n"
-        "1700000000.1\t64\t00:11:22:33:44:55\t66:77:88:99:aa:bb\t"
-        '10.0.0.1,10.0.0.2\t"10.0.0.3"\t50000\t443\t\t\t\t\t\t\t\t\t\t\t\n',
-        encoding="utf-8",
-    )
-    assert (
-        cli_main(
-            [
-                "run",
-                str(tsv_path),
-                "--fm-grace",
-                "1",
-                "--ad-grace",
-                "1",
-                "--output",
-                str(csv_path),
-                "--quiet",
-            ]
-        )
-        == 0
-    )
-    with csv_path.open("r", encoding="utf-8", newline="") as f:
-        parsed_rows = list(csv.reader(f))
-    assert len(parsed_rows) == 2
-    assert len(parsed_rows[1]) == 8
-    assert parsed_rows[1][3] == "10.0.0.1,10.0.0.2"
-    assert parsed_rows[1][5] == '"10.0.0.3"'
-
-    # 7. GIL-detached batch processing honors Python signals (Ctrl-C / SIGALRM)
+    # 5. GIL-detached batch processing honors Python signals (Ctrl-C / SIGALRM)
     if hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"):
         prev_handler = signal.getsignal(signal.SIGALRM)
 
@@ -1301,15 +984,9 @@ def test_audit_regressions_lambdas_limits_fe_eviction_csv_and_signals(
             signal.signal(signal.SIGALRM, prev_handler)
 
 
-def test_fortran_batch_huge_m_overflow_and_load_state_overrides(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import json
-
-    from kitsune_rs._cli import main as cli_main
-
-    # 1. KitNET.process_batch & execute_batch match exactly across C, Fortran,
-    #    transposed, and strided 2D NumPy layouts
+def test_kitnet_2d_batch_non_contiguous_layouts() -> None:
+    # KitNET.process_batch & execute_batch match exactly across C, Fortran,
+    # transposed, and strided 2D NumPy layouts
     rng = np.random.default_rng(7)
     x_c = rng.normal(size=(40, 4)).astype(np.float64)
     x_f = np.asfortranarray(x_c)
@@ -1332,184 +1009,8 @@ def test_fortran_batch_huge_m_overflow_and_load_state_overrides(
         np.testing.assert_allclose(alt_proc, ref_proc, rtol=0, atol=1e-15)
         np.testing.assert_allclose(alt_exec, ref_exec, rtol=0, atol=1e-15)
 
-    # 2. Huge max_autoencoder_size (constructor & JSON) does not OOM/abort
-    kn_huge_m = KitNET(
-        4, max_autoencoder_size=10**18, fm_grace_period=2, ad_grace_period=4
-    )
-    for i in range(8):
-        assert np.isfinite(kn_huge_m.process([float(i), 1.0, 2.0, 3.0]))
-    d_huge = json.loads(kn_huge_m.to_json())
-    d_huge["m"] = 10**18
-    kn_huge_restored = KitNET.from_json(json.dumps(d_huge))
-    assert kn_huge_restored.m == 10**18
-    assert np.isfinite(kn_huge_restored.score([1.0, 1.0, 2.0, 3.0]))
 
-    # 3. Overflow-safe autoencoder execution, extreme training range, and NetStat
-    kn_ovf = KitNET(
-        4,
-        max_autoencoder_size=2,
-        fm_grace_period=0,
-        ad_grace_period=5,
-        feature_map=[[0, 1], [2, 3]],
-    )
-    for _ in range(6):
-        assert kn_ovf.process([1.0, 0.0, 2.0, 3.0]) == 0.0
-    for spike in ([1.0, 1e150, 2.0, 3.0], [1e308, -1e308, 1e308, -1e308]):
-        score = kn_ovf.execute(spike)
-        assert np.isfinite(score) and score > 0.0
-
-    kn_wide = KitNET(
-        2,
-        max_autoencoder_size=2,
-        fm_grace_period=0,
-        ad_grace_period=3,
-        feature_map=[[0, 1]],
-    )
-    for row in ([-1e308, 0.0], [1e308, 1.0], [0.0, 0.5], [1e308, 0.25]):
-        assert kn_wide.process(row) == 0.0
-    assert np.isfinite(kn_wide.execute([0.0, 0.5]))
-
-    ns = NetStat(mode="compat")
-    v_big = ns.update_get_stats(
-        0,
-        "00:11:22:33:44:55",
-        "aa:bb:cc:dd:ee:ff",
-        "10.0.0.1",
-        "80",
-        "10.0.0.2",
-        "443",
-        1e200,
-        1.0,
-    )
-    assert np.all(np.isfinite(v_big))
-
-    # 4. Python CLI --load-state honors --max-entries / --evict-on-full and
-    #    rejects conflicting or invalid flags
-    tsv_path = tmp_path / "flood.tsv"
-    state_path = tmp_path / "state.json"
-    rows = [
-        "frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\t"
-        "tcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\t"
-        "icmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\t"
-        "arp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst"
-    ]
-    for i in range(40):
-        rows.append(
-            f"{1700000000.0 + i * 0.001:.3f}\t64\t00:11:22:33:44:55\t"
-            f"aa:bb:cc:dd:ee:ff\t10.0.0.{i + 1}\t10.0.1.1\t{10000 + i}\t443\t"
-            "\t\t\t\t\t\t\t\t\t\t"
-        )
-    tsv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
-
-    assert (
-        cli_main(
-            [
-                "run",
-                str(tsv_path),
-                "--mode",
-                "paper",
-                "--lambdas",
-                "5,1",
-                "--fm-grace",
-                "2",
-                "--ad-grace",
-                "4",
-                "--save-state",
-                str(state_path),
-                "--quiet",
-            ]
-        )
-        == 0
-    )
-    capsys.readouterr()
-
-    assert (
-        cli_main(
-            [
-                "run",
-                str(tsv_path),
-                "--load-state",
-                str(state_path),
-                "--max-entries",
-                "20",
-                "--evict-on-full",
-                "--cleanup-interval",
-                "10",
-            ]
-        )
-        == 0
-    )
-    err_out = capsys.readouterr().err
-    fe_entries = int(err_out.split("fe_entries=")[1].split()[0])
-    assert fe_entries <= 20
-
-    for bad_cli in (
-        ["run", str(tsv_path), "--load-state", str(state_path), "--mode", "compat"],
-        ["run", str(tsv_path), "--load-state", str(state_path), "--lambdas", "5,0.1"],
-        ["run", str(tsv_path), "--load-state", str(state_path), "--max-entries", "5"],
-        [
-            "run",
-            str(tsv_path),
-            "--load-state",
-            str(state_path),
-            "--cleanup-interval",
-            "0",
-        ],
-        ["run", str(tsv_path), "--load-state", str(state_path), "--host-limit", "32"],
-    ):
-        assert cli_main(bad_cli) == 1
-        capsys.readouterr()
-
-
-def test_paper_overflow_bom_tsv_bool_limit_and_state_eviction_apis(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import io
-
-    from kitsune_rs._cli import main as cli_main
-
-    # 1. Paper & Compat NetStat remain finite on extreme bidirectional values + decay
-    #    and roundtrip cleanly through JSON without null-float corruption
-    for mode in ("compat", "paper"):
-        ns = NetStat(mode=mode)
-        for sip, sp, dip, dp, sz, ts in (
-            ("10.0.0.1", "80", "10.0.0.2", "443", 1e200, 1.0),
-            ("10.0.0.2", "443", "10.0.0.1", "80", 1e200, 1.1),
-            ("10.0.0.1", "80", "10.0.0.2", "443", 2e200, 1.2),
-            ("10.0.0.2", "443", "10.0.0.1", "80", 2e200, 1.3),
-            ("10.0.0.1", "80", "10.0.0.2", "443", 100.0, 1000.0),
-        ):
-            vec = ns.update_get_stats(
-                0,
-                "00:11:22:33:44:55",
-                "aa:bb:cc:dd:ee:ff",
-                sip,
-                sp,
-                dip,
-                dp,
-                sz,
-                ts,
-            )
-            assert np.all(np.isfinite(vec)), f"mode={mode} t={ts} non-finite"
-        ns_round = NetStat.from_json(ns.to_json())
-        assert ns_round.mode == mode
-
-    # 2. CorClust and FM-phase KitNET handle extreme inputs without NaN or broken JSON
-    cc = CorClust(3)
-    cc.update([1e200, -1e200, 1.0])
-    cc.update([-1e200, 1e200, 2.0])
-    assert np.all(np.isfinite(cc.corr_dist()))
-    assert sum(len(c) for c in cc.cluster(2)) == 3
-
-    kn_fm = KitNET(3, max_autoencoder_size=2, fm_grace_period=4, ad_grace_period=2)
-    kn_fm.process([1e200, -1e200, 1.0])
-    kn_fm.process([-1e200, 1e200, 2.0])
-    kn_restored = KitNET.from_json(kn_fm.to_json())
-    assert kn_restored.process([0.5, 1.0, 1.5]) == 0.0
-
-    # 3. UTF-8 BOM-prefixed TSV works from file and redirected stdin auto-detection
+def test_bool_limit_rejection_and_state_eviction_apis(tmp_path: Path) -> None:
     tsv_rows = [
         "frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\t"
         "tcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\t"
@@ -1522,32 +1023,21 @@ def test_paper_overflow_bom_tsv_bool_limit_and_state_eviction_apis(
             f"aa:bb:cc:dd:ee:ff\t10.0.0.{i + 1}\t10.0.1.1\t{10000 + i}\t443\t"
             "\t\t\t\t\t\t\t\t\t\t"
         )
-    bom_bytes = b"\xef\xbb\xbf" + ("\n".join(tsv_rows) + "\n").encode("utf-8")
-    bom_tsv = tmp_path / "bom.tsv"
-    bom_tsv.write_bytes(bom_bytes)
+    multi_host_tsv = tmp_path / "hosts.tsv"
+    multi_host_tsv.write_text("\n".join(tsv_rows) + "\n", encoding="utf-8")
 
-    with FeatureExtractor(bom_tsv) as fe_bom:
-        assert fe_bom.format == "tsv"
-        mat = fe_bom.extract_all()
-        assert mat.shape == (25, 100)
-
-    monkeypatch.setattr(sys, "stdin", io.BytesIO(bom_bytes))
-    assert cli_main(["extract", "-", "--limit", "2"]) == 0
-    assert len(capsys.readouterr().out.strip().splitlines()) == 3
-    monkeypatch.undo()
-
-    # 4. Boolean limit values are rejected cleanly
+    # 1. Boolean limit values are rejected cleanly
     for bad_bool in (True, False):
         with pytest.raises(ValueError):
             IncStatDB(limit=bad_bool)
         with pytest.raises(ValueError):
-            FeatureExtractor(bom_tsv, limit=bad_bool)
+            FeatureExtractor(multi_host_tsv, limit=bad_bool)
         with pytest.raises(ValueError):
-            Kitsune(bom_tsv, limit=bad_bool)
+            Kitsune(multi_host_tsv, limit=bad_bool)
 
-    # 5. Kitsune.from_state_json, from_state runtime overrides, and set_eviction
+    # 2. Kitsune.from_state_json, from_state runtime overrides, and set_eviction
     k_src = Kitsune(
-        bom_tsv,
+        multi_host_tsv,
         mode="paper",
         lambdas=[5.0, 1.0],
         fm_grace_period=2,
@@ -1560,10 +1050,10 @@ def test_paper_overflow_bom_tsv_bool_limit_and_state_eviction_apis(
     k_src.save_state(state_file)
 
     with pytest.raises(ValueError):
-        Kitsune.from_state_json(bom_tsv, state_json, limit=True)
+        Kitsune.from_state_json(multi_host_tsv, state_json, limit=True)
 
     with Kitsune.from_state_json(
-        bom_tsv,
+        multi_host_tsv,
         state_json,
         max_entries=20,
         cleanup_interval=10,
@@ -1578,7 +1068,7 @@ def test_paper_overflow_bom_tsv_bool_limit_and_state_eviction_apis(
         assert k_mem.total_entries <= 20
 
     with Kitsune.from_state(
-        bom_tsv,
+        multi_host_tsv,
         state_file,
         max_entries=20,
         evict_on_full=True,

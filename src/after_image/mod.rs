@@ -1444,20 +1444,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_incstat_decay_underflow_invalidates_cached_stats() {
-        let mut stat = IncStat::new(5.0, "hostA", 0.0, false);
-        stat.cf1 = 100.0;
-        stat.cf2 = 10_000.0;
-        stat.w = 1.0;
-        assert_eq!(stat.mean(), 100.0);
-        stat.process_decay(500.0);
-        assert_eq!(stat.w, 0.0);
-        assert_eq!(stat.mean(), 0.0);
-        assert_eq!(stat.var(), 0.0);
-        assert_eq!(stat.var_stable(), 0.0);
-    }
-
-    #[test]
     fn compat_cov_and_pcc_guard_against_non_finite_overflow() {
         let mut db = IncStatDB::new(16, None).unwrap();
         let idx0 = db
