@@ -50,7 +50,7 @@ impl CorClust {
     }
 
     #[cfg(feature = "serde")]
-    pub(crate) fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         let expected_mat = self.n.checked_mul(self.n).ok_or_else(|| {
             KitsuneError::InvalidParameter("CorClust feature count overflows matrix size".into())
         })?;
@@ -92,6 +92,11 @@ impl CorClust {
                 "CorClust input contains non-finite value {bad} at index {idx}"
             )));
         }
+        self.update_unchecked(x);
+        Ok(())
+    }
+
+    pub(crate) fn update_unchecked(&mut self, x: &[f64]) {
         if self.scratch_crt.len() != self.n {
             self.scratch_crt.resize(self.n, 0.0);
         }
@@ -115,8 +120,6 @@ impl CorClust {
                 row[j] += ci * crt_slice[j];
             }
         }
-
-        Ok(())
     }
 
     /// Computes the `n × n` pairwise correlation distance matrix

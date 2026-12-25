@@ -228,7 +228,7 @@ impl DenoisingAutoencoder {
     }
 
     #[cfg(feature = "serde")]
-    pub(crate) fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         let n_vis = self.params.n_visible;
         let n_hid = self.params.n_hidden;
         if n_vis == 0 || n_hid == 0 {
@@ -296,10 +296,9 @@ impl DenoisingAutoencoder {
         }
     }
 
-    /// Performs a single online SGD training step on `x` and returns the training RMSE.
-    pub fn train(&mut self, x: &[f64]) -> Result<f64> {
+    #[inline]
+    fn validate_input(&self, x: &[f64], op: &str) -> Result<()> {
         let n_vis = self.params.n_visible;
-        let n_hid = self.params.n_hidden;
         if x.len() != n_vis {
             return Err(KitsuneError::InvalidParameter(format!(
                 "Autoencoder expected input of length {n_vis}, got {}",
@@ -308,9 +307,21 @@ impl DenoisingAutoencoder {
         }
         if let Some((idx, &bad)) = x.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(KitsuneError::InvalidParameter(format!(
-                "Autoencoder train input contains non-finite value {bad} at index {idx}"
+                "Autoencoder {op} input contains non-finite value {bad} at index {idx}"
             )));
         }
+        Ok(())
+    }
+
+    /// Performs a single online SGD training step on `x` and returns the training RMSE.
+    pub fn train(&mut self, x: &[f64]) -> Result<f64> {
+        self.validate_input(x, "train")?;
+        Ok(self.train_unchecked(x))
+    }
+
+    pub(crate) fn train_unchecked(&mut self, x: &[f64]) -> f64 {
+        let n_vis = self.params.n_visible;
+        let n_hid = self.params.n_hidden;
         self.ensure_scratch();
         self.n_trained += 1;
 
@@ -396,24 +407,14 @@ impl DenoisingAutoencoder {
             self.hbias[j] += lr * self.buf_lh1[j];
         }
 
-        Ok((sq_err_sum / (n_vis as f64)).sqrt())
+        (sq_err_sum / (n_vis as f64)).sqrt()
     }
 
     /// Reconstructs an already `[0, 1]`-normalized input vector `x_norm`.
     pub fn reconstruct(&self, x_norm: &[f64]) -> Result<Vec<f64>> {
+        self.validate_input(x_norm, "reconstruct")?;
         let n_vis = self.params.n_visible;
         let n_hid = self.params.n_hidden;
-        if x_norm.len() != n_vis {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "Autoencoder expected input of length {n_vis}, got {}",
-                x_norm.len()
-            )));
-        }
-        if let Some((idx, &bad)) = x_norm.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "Autoencoder reconstruct input contains non-finite value {bad} at index {idx}"
-            )));
-        }
 
         let mut y = self.hbias.clone();
         for (i, &xi) in x_norm.iter().enumerate() {
@@ -442,31 +443,25 @@ impl DenoisingAutoencoder {
     ///
     /// Thread-safe (`&self`) and zero-allocation for typical autoencoder sizes (`≤ 64` units).
     pub fn execute(&self, x: &[f64]) -> Result<f64> {
+        self.validate_input(x, "execute")?;
+        Ok(self.execute_unchecked(x))
+    }
+
+    pub(crate) fn execute_unchecked(&self, x: &[f64]) -> f64 {
         let n_vis = self.params.n_visible;
         let n_hid = self.params.n_hidden;
-        if x.len() != n_vis {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "Autoencoder expected input of length {n_vis}, got {}",
-                x.len()
-            )));
-        }
-        if let Some((idx, &bad)) = x.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "Autoencoder execute input contains non-finite value {bad} at index {idx}"
-            )));
-        }
         if self.n_trained == 0 || self.n_trained < self.params.grace_period {
-            return Ok(0.0);
+            return 0.0;
         }
 
         if n_vis <= STACK_CAP && n_hid <= STACK_CAP {
             let mut x_norm = [0.0_f64; STACK_CAP];
             let mut y = [0.0_f64; STACK_CAP];
-            Ok(self.execute_with_bufs(x, &mut x_norm[..n_vis], &mut y[..n_hid]))
+            self.execute_with_bufs(x, &mut x_norm[..n_vis], &mut y[..n_hid])
         } else {
             let mut x_norm = vec![0.0_f64; n_vis];
             let mut y = vec![0.0_f64; n_hid];
-            Ok(self.execute_with_bufs(x, &mut x_norm, &mut y))
+            self.execute_with_bufs(x, &mut x_norm, &mut y)
         }
     }
 

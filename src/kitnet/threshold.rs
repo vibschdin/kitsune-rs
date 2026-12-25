@@ -132,7 +132,7 @@ impl LogNormalCalibrator {
     }
 
     #[cfg(feature = "serde")]
-    pub(crate) fn validate(&self) -> crate::error::Result<()> {
+    fn validate(&self) -> crate::error::Result<()> {
         if !self.mean.is_finite() || !self.m2.is_finite() || self.m2 < 0.0 {
             return Err(crate::error::KitsuneError::InvalidParameter(format!(
                 "LogNormalCalibrator deserialized state has invalid moments (mean={}, m2={})",

@@ -112,7 +112,7 @@ impl IncStat {
 
     /// Applies exponential decay `2^(-λ (t - t_last))` when `timestamp > last_timestamp`.
     #[inline]
-    pub fn process_decay(&mut self, timestamp: f64) {
+    fn process_decay(&mut self, timestamp: f64) {
         let time_diff = timestamp - self.last_timestamp;
         if time_diff > 0.0 {
             let factor = 2.0_f64.powf(-self.lambda * time_diff);
@@ -120,8 +120,7 @@ impl IncStat {
             self.cf2 *= factor;
             self.w *= factor;
             self.last_timestamp = timestamp;
-            if self.w == 0.0
-                || !self.w.is_normal()
+            if !self.w.is_normal()
                 || (self.cf1 != 0.0 && !self.cf1.is_normal())
                 || (self.cf2 != 0.0 && !self.cf2.is_normal())
             {
@@ -151,7 +150,7 @@ impl IncStat {
 
     /// Current damped mean `μ = CF1 / w` (lazily cached).
     #[inline]
-    pub fn mean(&mut self) -> f64 {
+    fn mean(&mut self) -> f64 {
         if self.cur_mean.is_nan() {
             self.cur_mean = if self.w == 0.0 {
                 0.0
@@ -164,7 +163,7 @@ impl IncStat {
 
     /// Current damped variance `|CF2 / w - μ²|` (lazily cached).
     #[inline]
-    pub fn var(&mut self) -> f64 {
+    fn var(&mut self) -> f64 {
         if self.cur_var.is_nan() {
             let m = self.mean();
             let raw = if self.w == 0.0 {
@@ -177,18 +176,12 @@ impl IncStat {
         self.cur_var
     }
 
-    /// Current damped standard deviation `sqrt(var)`.
-    #[inline]
-    pub fn std(&mut self) -> f64 {
-        self.var().sqrt()
-    }
-
     /// Current damped variance `|CF2 / w - μ²|` with floating-point cancellation guard.
     ///
     /// Zeroes tiny negative/positive cancellation noise when all observations are constant
     /// (preventing spurious non-zero standard deviations that explode `pcc`).
     #[inline]
-    pub fn var_stable(&mut self) -> f64 {
+    fn var_stable(&mut self) -> f64 {
         let m = self.mean();
         let raw = if self.w == 0.0 {
             0.0
@@ -206,7 +199,7 @@ impl IncStat {
 
     /// Computes and caches 1D summary `[weight, mean, variance]`, matching `AfterImage.py`'s `allstats_1D()`.
     #[inline]
-    pub fn allstats_1d(&mut self) -> [f64; 3] {
+    fn allstats_1d(&mut self) -> [f64; 3] {
         let m = self.mean();
         let v = self.var();
         [self.w, m, v]
@@ -214,7 +207,7 @@ impl IncStat {
 
     /// Computes 1D summary `[weight, mean, std]` (actual standard deviation `σ`, Paper Table I).
     #[inline]
-    pub fn allstats_1d_std(&mut self) -> [f64; 3] {
+    fn allstats_1d_std(&mut self) -> [f64; 3] {
         let m = self.mean();
         let s = self.var_stable().sqrt();
         [self.w, m, s]
@@ -263,7 +256,7 @@ impl IncStatCov {
 
     /// Approximated damped covariance `CF3 / w3`.
     #[inline]
-    pub fn cov(&self) -> f64 {
+    fn cov(&self) -> f64 {
         if self.w3 == 0.0 {
             0.0
         } else {
@@ -670,7 +663,7 @@ impl IncStatDB {
             self.remove_stat_at(idx);
         }
 
-        if self.total_entries >= self.limit && self.evict_on_full && self.limit > 0 {
+        if self.total_entries >= self.limit {
             if let Some(idx) = best_idx {
                 self.remove_stat_at(idx);
             }
@@ -723,7 +716,7 @@ impl IncStatDB {
             self.remove_stat_at(idx);
         }
 
-        if self.total_entries >= self.limit && self.evict_on_full && self.limit > 0 {
+        if self.total_entries >= self.limit {
             if let Some(idx) = best_idx {
                 self.remove_stat_at(idx);
             } else {
@@ -774,18 +767,6 @@ impl IncStatDB {
             key: format!("{id}_{lambda}"),
             limit: self.limit,
         })
-    }
-
-    /// Registers a stream `(id, lambda)` if missing and returns its arena index.
-    #[inline]
-    pub(crate) fn register(
-        &mut self,
-        id: &str,
-        lambda: f64,
-        init_time: f64,
-        is_type_diff: bool,
-    ) -> Result<usize> {
-        self.register_with_protected(id, lambda, init_time, is_type_diff, None)
     }
 
     fn register_with_protected(
@@ -845,7 +826,7 @@ impl IncStatDB {
     }
 
     #[cfg(feature = "serde")]
-    pub(crate) fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         if let Some(lam) = self.default_lambda {
             if !lam.is_finite() || lam <= 0.0 {
                 return Err(KitsuneError::InvalidParameter(format!(
@@ -1011,44 +992,33 @@ impl IncStatDB {
     }
 
     #[inline]
-    pub(crate) fn update_indexed(
-        &mut self,
-        id: &str,
-        t: f64,
-        v: f64,
-        lambda: f64,
-        is_type_diff: bool,
-    ) -> Result<usize> {
-        if !t.is_finite() || !v.is_finite() {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "AfterImage observation must be finite, got t={t}, v={v}"
-            )));
+    fn pair_vars(&mut self, pair: [usize; 2]) -> (f64, f64) {
+        match self.mode {
+            AfterImageMode::Compat => (self.stat_mut(pair[0]).var(), self.stat_mut(pair[1]).var()),
+            AfterImageMode::Paper => (
+                self.stat_mut(pair[0]).var_stable(),
+                self.stat_mut(pair[1]).var_stable(),
+            ),
         }
-        let idx = self.register(id, lambda, t, is_type_diff)?;
-        self.insert_and_update_covs(idx, v, t);
-        Ok(idx)
     }
 
     #[inline]
-    fn cov_stats1(&mut self, cov_idx: usize) -> [f64; 2] {
-        let pair = self.cov(cov_idx).stats;
+    fn cov_stats1_from_vars(&self, cov_idx: usize, v0: f64, v1: f64) -> [f64; 2] {
+        let s0_std = v0.sqrt();
+        let s1_std = v1.sqrt();
+        let ss = s0_std * s1_std;
         match self.mode {
             AfterImageMode::Compat => {
                 let cov_val = self.cov(cov_idx).cov();
-                let s0_std = self.stat_mut(pair[0]).std();
-                let s1_std = self.stat_mut(pair[1]).std();
-                let ss = s0_std * s1_std;
                 let pcc = if ss != 0.0 { cov_val / ss } else { 0.0 };
                 [cov_val, pcc]
             }
             AfterImageMode::Paper => {
                 // Paper Table I: Cov = SR_ij / (w_i + w_j)
+                let pair = self.cov(cov_idx).stats;
                 let w_sum = self.stat(pair[0]).w + self.stat(pair[1]).w;
                 let cf3 = self.cov(cov_idx).cf3;
                 let cov_val = if w_sum > 0.0 { cf3 / w_sum } else { 0.0 };
-                let s0_std = self.stat_mut(pair[0]).var_stable().sqrt();
-                let s1_std = self.stat_mut(pair[1]).var_stable().sqrt();
-                let ss = s0_std * s1_std;
                 let pcc = if ss > 1e-15 {
                     (cov_val / ss).clamp(-1.0, 1.0)
                 } else {
@@ -1060,17 +1030,17 @@ impl IncStatDB {
     }
 
     #[inline]
+    fn cov_stats1(&mut self, cov_idx: usize) -> [f64; 2] {
+        let pair = self.cov(cov_idx).stats;
+        let (v0, v1) = self.pair_vars(pair);
+        self.cov_stats1_from_vars(cov_idx, v0, v1)
+    }
+
+    #[inline]
     fn cov_stats2(&mut self, cov_idx: usize) -> [f64; 4] {
         let pair = self.cov(cov_idx).stats;
         // Radius: sqrt(var0^2 + var1^2) (Paper Table I & AfterImage.py line 89-92)
-        let (v0, v1) = if self.mode == AfterImageMode::Compat {
-            (self.stat_mut(pair[0]).var(), self.stat_mut(pair[1]).var())
-        } else {
-            (
-                self.stat_mut(pair[0]).var_stable(),
-                self.stat_mut(pair[1]).var_stable(),
-            )
-        };
+        let (v0, v1) = self.pair_vars(pair);
         let radius = (v0 * v0 + v1 * v1).sqrt();
 
         // Magnitude: sqrt(mean0^2 + mean1^2)
@@ -1078,7 +1048,7 @@ impl IncStatDB {
         let m1 = self.stat_mut(pair[1]).mean();
         let magnitude = (m0 * m0 + m1 * m1).sqrt();
 
-        let [cov_val, pcc] = self.cov_stats1(cov_idx);
+        let [cov_val, pcc] = self.cov_stats1_from_vars(cov_idx, v0, v1);
         [radius, magnitude, cov_val, pcc]
     }
 
@@ -1100,7 +1070,13 @@ impl IncStatDB {
         lambda: f64,
         is_type_diff: bool,
     ) -> Result<[f64; 3]> {
-        let idx = self.update_indexed(id, t, v, lambda, is_type_diff)?;
+        if !t.is_finite() || !v.is_finite() {
+            return Err(KitsuneError::InvalidParameter(format!(
+                "AfterImage observation must be finite, got t={t}, v={v}"
+            )));
+        }
+        let idx = self.register_with_protected(id, lambda, t, is_type_diff, None)?;
+        self.insert_and_update_covs(idx, v, t);
         Ok(self.pull_1d_stats(idx))
     }
 
@@ -1115,7 +1091,7 @@ impl IncStatDB {
         } else {
             // Exact Compat semantics (1D update incl. existing covs, then 2D update)
             self.insert_and_update_covs(idx1, v, t);
-            let s1 = self.pull_1d_stats(idx1);
+            let s1 = self.stat_mut(idx1).allstats_1d();
             let cov_idx = self.get_or_create_cov_for_indices(idx1, idx2, t);
             self.update_cov_by_index(cov_idx, idx1, v, t);
             (s1, cov_idx)
@@ -1381,6 +1357,6 @@ mod tests {
         assert_eq!(stat.w, 0.0);
         assert_eq!(stat.mean(), 0.0);
         assert_eq!(stat.var(), 0.0);
-        assert_eq!(stat.std(), 0.0);
+        assert_eq!(stat.var_stable(), 0.0);
     }
 }

@@ -475,24 +475,6 @@ fn run(
                 ..Default::default()
             };
 
-            #[cfg(feature = "serde")]
-            let preloaded_model = match load_model {
-                Some(ref model_path) => {
-                    let json = std::fs::read_to_string(model_path)?;
-                    Some(KitNET::from_json(&json)?)
-                }
-                None => None,
-            };
-
-            #[cfg(feature = "serde")]
-            let preloaded_state = match load_state {
-                Some(ref state_path) => {
-                    let json = std::fs::read_to_string(state_path)?;
-                    Some(KitsuneSnapshot::from_json(&json)?)
-                }
-                None => None,
-            };
-
             let is_stdin = input.as_os_str() == "-";
             let opts = RunOptions {
                 input_label: if is_stdin {
@@ -512,27 +494,33 @@ fn run(
                 quiet,
             };
 
-            let source = open_path_or_stream(&input, parsed_format, || stdin)?;
             #[cfg(feature = "serde")]
-            let mut kitsune = match (preloaded_state, preloaded_model) {
-                (Some(snap), _) => {
-                    let fe = FeatureExtractor::from_source(source, limit, snap.net_stat);
-                    Kitsune::from_feature_extractor_with_model(fe, snap.kitnet)?
-                }
-                (None, Some(model)) => {
-                    let nstat = config.build_net_stat()?;
-                    let fe = FeatureExtractor::from_source(source, limit, nstat);
-                    Kitsune::from_feature_extractor_with_model(fe, model)?
-                }
-                (None, None) => {
-                    let nstat = config.build_net_stat()?;
-                    let fe = FeatureExtractor::from_source(source, limit, nstat);
-                    Kitsune::from_feature_extractor(fe, config)?
+            let mut kitsune = if let Some(ref state_path) = load_state {
+                let json = std::fs::read_to_string(state_path)?;
+                let snap = KitsuneSnapshot::from_json(&json)?;
+                let source = open_path_or_stream(&input, parsed_format, || stdin)?;
+                let fe = FeatureExtractor::from_source(source, limit, snap.net_stat);
+                Kitsune::from_feature_extractor_with_model(fe, snap.kitnet)?
+            } else {
+                let preloaded_model = match load_model {
+                    Some(ref model_path) => {
+                        let json = std::fs::read_to_string(model_path)?;
+                        Some(KitNET::from_json(&json)?)
+                    }
+                    None => None,
+                };
+                let nstat = config.build_net_stat()?;
+                let source = open_path_or_stream(&input, parsed_format, || stdin)?;
+                let fe = FeatureExtractor::from_source(source, limit, nstat);
+                match preloaded_model {
+                    Some(model) => Kitsune::from_feature_extractor_with_model(fe, model)?,
+                    None => Kitsune::from_feature_extractor(fe, config)?,
                 }
             };
             #[cfg(not(feature = "serde"))]
             let mut kitsune = {
                 let nstat = config.build_net_stat()?;
+                let source = open_path_or_stream(&input, parsed_format, || stdin)?;
                 let fe = FeatureExtractor::from_source(source, limit, nstat);
                 Kitsune::from_feature_extractor(fe, config)?
             };
@@ -735,7 +723,7 @@ fn execute_pipeline<R: BufRead>(
 
     #[cfg(feature = "serde")]
     if let Some(ref state_path) = opts.save_state {
-        let json = kitsune.snapshot().to_json()?;
+        let json = kitsune.snapshot_to_json()?;
         std::fs::write(state_path, json)?;
         if !opts.quiet {
             writeln!(

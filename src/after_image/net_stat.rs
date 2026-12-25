@@ -737,7 +737,7 @@ impl NetStat {
     }
 
     #[cfg(feature = "serde")]
-    pub(crate) fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         if self.lambdas.is_empty() {
             return Err(KitsuneError::InvalidParameter(
                 "NetStat deserialized lambdas cannot be empty".into(),
@@ -782,7 +782,6 @@ impl NetStat {
                     self.mode.as_str()
                 )));
             }
-            db.validate()?;
         }
         Ok(())
     }

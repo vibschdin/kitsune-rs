@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+from ._kitsune_rs import CorClust as _CorClust
+from ._kitsune_rs import DenoisingAutoencoder as _DenoisingAutoencoder
+from ._kitsune_rs import FeatureExtractor as _FeatureExtractor
+from ._kitsune_rs import IncStatDB as _IncStatDB
 from ._kitsune_rs import (
-    CorClust,
-    DenoisingAutoencoder,
-    FeatureExtractor,
-    IncStatDB,
     KitNET,
     Kitsune,
-    NetStat,
 )
+from ._kitsune_rs import NetStat as _NetStat
 
 
 class dA_params:
@@ -52,9 +52,9 @@ class dA_params:
     def hiddenRatio(self, value: float | None) -> None:
         self.hidden_ratio = value
 
-    def build(self) -> DenoisingAutoencoder:
+    def build(self) -> _DenoisingAutoencoder:
         """Instantiate a ``DenoisingAutoencoder`` from these parameters."""
-        return DenoisingAutoencoder(
+        return _DenoisingAutoencoder(
             n_visible=self.n_visible,
             n_hidden=self.n_hidden,
             lr=self.lr,
@@ -65,21 +65,16 @@ class dA_params:
         )
 
 
-FE = FeatureExtractor
-netStat = NetStat
-incStatDB = IncStatDB
-corClust = CorClust
-dA = DenoisingAutoencoder
+FE = _FeatureExtractor
+netStat = _NetStat
+incStatDB = _IncStatDB
+corClust = _CorClust
+dA = _DenoisingAutoencoder
 
 __all__ = [
     "FE",
-    "CorClust",
-    "DenoisingAutoencoder",
-    "FeatureExtractor",
-    "IncStatDB",
     "KitNET",
     "Kitsune",
-    "NetStat",
     "corClust",
     "dA",
     "dA_params",

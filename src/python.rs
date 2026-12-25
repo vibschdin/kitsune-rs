@@ -30,6 +30,16 @@ fn open_packet_source(path: &Path, format: Option<&str>) -> Result<PacketSource<
     open_path_or_stream(path, parsed_format, io::stdin)
 }
 
+fn open_feature_extractor(
+    file_path: &Path,
+    format: Option<&str>,
+    config: &KitsuneConfig,
+) -> PyResult<FeatureExtractor<PyPacketReader>> {
+    let nstat = config.build_net_stat().map_err(to_py_err)?;
+    let source = open_packet_source(file_path, format).map_err(to_py_err)?;
+    Ok(FeatureExtractor::from_source(source, config.limit, nstat))
+}
+
 fn to_py_err(err: KitsuneError) -> PyErr {
     match err {
         KitsuneError::Io(e) => PyIOError::new_err(e.to_string()),
@@ -1068,13 +1078,10 @@ impl PyFeatureExtractor {
         cutoff_weight: f64,
         evict_on_full: bool,
     ) -> PyResult<Self> {
-        let lim = parse_limit(limit)?;
-        let lam = parse_lambdas(lambdas)?;
-        let parsed_mode = AfterImageMode::parse(mode).map_err(to_py_err)?;
         let cfg = KitsuneConfig {
-            limit: lim,
-            lambdas: lam,
-            feature_mode: parsed_mode,
+            limit: parse_limit(limit)?,
+            lambdas: parse_lambdas(lambdas)?,
+            feature_mode: AfterImageMode::parse(mode).map_err(to_py_err)?,
             max_entries,
             host_limit,
             host_simplex_limit,
@@ -1083,9 +1090,7 @@ impl PyFeatureExtractor {
             evict_on_full,
             ..Default::default()
         };
-        let nstat = cfg.build_net_stat().map_err(to_py_err)?;
-        let source = open_packet_source(&file_path, format).map_err(to_py_err)?;
-        let inner = FeatureExtractor::from_source(source, lim, nstat);
+        let inner = open_feature_extractor(&file_path, format, &cfg)?;
         Ok(Self { inner })
     }
 
@@ -1241,24 +1246,19 @@ impl PyKitsune {
         cutoff_weight: f64,
         evict_on_full: bool,
     ) -> PyResult<Self> {
-        let lim = parse_limit(limit)?;
-        let lam = parse_lambdas(lambdas)?;
-        let parsed_mode = AfterImageMode::parse(mode).map_err(to_py_err)?;
-        let resolved_fm = fm_grace_period.or(FM_grace_period);
-        let resolved_ad = ad_grace_period.unwrap_or(AD_grace_period);
         let config = KitsuneConfig {
-            limit: lim,
+            limit: parse_limit(limit)?,
             max_autoencoder_size,
-            fm_grace_period: resolved_fm,
-            ad_grace_period: resolved_ad,
+            fm_grace_period: fm_grace_period.or(FM_grace_period),
+            ad_grace_period: ad_grace_period.unwrap_or(AD_grace_period),
             cal_grace_period,
             train_threshold,
             extend_grace_on_skip,
             learning_rate,
             hidden_ratio,
             feature_map,
-            lambdas: lam,
-            feature_mode: parsed_mode,
+            lambdas: parse_lambdas(lambdas)?,
+            feature_mode: AfterImageMode::parse(mode).map_err(to_py_err)?,
             max_entries,
             host_limit,
             host_simplex_limit,
@@ -1267,9 +1267,7 @@ impl PyKitsune {
             evict_on_full,
             seed,
         };
-        let nstat = config.build_net_stat().map_err(to_py_err)?;
-        let source = open_packet_source(&file_path, format).map_err(to_py_err)?;
-        let fe = FeatureExtractor::from_source(source, lim, nstat);
+        let fe = open_feature_extractor(&file_path, format, &config)?;
         let inner = match model {
             Some(pretrained) => {
                 Kitsune::from_feature_extractor_with_model(fe, pretrained.inner.clone())
@@ -1504,16 +1502,16 @@ impl PyKitsune {
         write_text_file(&path, &json)
     }
 
-    /// Serializes both `KitNET` and live `NetStat` state to a warm-restart JSON string.
+    /// Serializes both `KitNET` and live `NetStat` state to a warm-restart JSON string without cloning.
     #[cfg(feature = "serde")]
     fn to_state_json(&self) -> PyResult<String> {
-        self.inner.snapshot().to_json().map_err(to_py_err)
+        self.inner.snapshot_to_json().map_err(to_py_err)
     }
 
-    /// Saves a complete warm-restart state snapshot (`KitNET` + `NetStat`) to disk.
+    /// Saves a complete warm-restart state snapshot (`KitNET` + `NetStat`) to disk without cloning.
     #[cfg(feature = "serde")]
     fn save_state(&self, path: std::path::PathBuf) -> PyResult<()> {
-        let json = self.inner.snapshot().to_json().map_err(to_py_err)?;
+        let json = self.inner.snapshot_to_json().map_err(to_py_err)?;
         write_text_file(&path, &json)
     }
 

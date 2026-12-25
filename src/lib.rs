@@ -490,6 +490,22 @@ impl<R: BufRead> Kitsune<R> {
             net_stat: self.fe.net_stat().clone(),
         }
     }
+
+    /// Serializes both the [`KitNET`] model and live AfterImage [`NetStat`] statistics directly
+    /// to JSON in [`KitsuneSnapshot`] format without cloning the underlying tables.
+    #[cfg(all(feature = "serde", any(feature = "cli", feature = "python")))]
+    pub(crate) fn snapshot_to_json(&self) -> Result<String> {
+        #[derive(serde::Serialize)]
+        struct KitsuneSnapshotRef<'a> {
+            kitnet: &'a KitNET,
+            net_stat: &'a NetStat,
+        }
+        let snap = KitsuneSnapshotRef {
+            kitnet: &self.anom_detector,
+            net_stat: self.fe.net_stat(),
+        };
+        Ok(serde_json::to_string(&snap)?)
+    }
 }
 
 #[cfg(test)]

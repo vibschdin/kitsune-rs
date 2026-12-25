@@ -489,6 +489,23 @@ impl KitNET {
         Ok((s, true))
     }
 
+    #[inline]
+    fn validate_input(&self, x: &[f64], op: &str) -> Result<()> {
+        if x.len() != self.n {
+            return Err(KitsuneError::InvalidParameter(format!(
+                "KitNET expected feature vector of length {}, got {}",
+                self.n,
+                x.len()
+            )));
+        }
+        if let Some((idx, &bad)) = x.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            return Err(KitsuneError::InvalidParameter(format!(
+                "KitNET {op} input contains non-finite value {bad} at index {idx}"
+            )));
+        }
+        Ok(())
+    }
+
     fn train_ad_step(&mut self, x: &[f64]) -> Result<f64> {
         let fmap = self
             .feature_map
@@ -503,7 +520,7 @@ impl KitNET {
             for &idx in cluster {
                 self.scratch_sub.push(x[idx]);
             }
-            self.scratch_l1[a] = self.ensemble_layer[a].train(&self.scratch_sub)?;
+            self.scratch_l1[a] = self.ensemble_layer[a].train_unchecked(&self.scratch_sub);
         }
         let out_ae = self
             .output_layer
@@ -534,22 +551,11 @@ impl KitNET {
     /// Returns `0.0` while in feature-mapping mode, or the output autoencoder's training RMSE
     /// while training the anomaly detector (or the pre-update score if skipped by `train_threshold`).
     pub fn train(&mut self, x: &[f64]) -> Result<f64> {
-        if x.len() != self.n {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "KitNET expected feature vector of length {}, got {}",
-                self.n,
-                x.len()
-            )));
-        }
-        if let Some((idx, &bad)) = x.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "KitNET train input contains non-finite value {bad} at index {idx}"
-            )));
-        }
+        self.validate_input(x, "train")?;
 
         let rmse = if self.n_trained <= self.fm_grace_period && self.feature_map.is_none() {
             let fm = self.fm.as_mut().ok_or(KitsuneError::ModelNotReady)?;
-            fm.update(x)?;
+            fm.update_unchecked(x);
             if self.n_trained == self.fm_grace_period {
                 let fmap = fm.cluster(self.m);
                 self.feature_map = Some(fmap);
@@ -562,7 +568,7 @@ impl KitNET {
                 let out_trained = self.n_effective_ad_trained();
                 let bootstrap = (self.ad_grace_period / 4).clamp(1, 500);
                 if out_trained >= bootstrap {
-                    let pre_score = self.score(x)?;
+                    let pre_score = self.score_unchecked(x)?;
                     if pre_score >= guard || !pre_score.is_finite() {
                         self.n_skipped_contaminated += 1;
                         if !self.extend_grace_on_skip {
@@ -589,18 +595,11 @@ impl KitNET {
     /// Evaluates the anomaly score (RMSE) of `x` **immutably** (`&self`), suitable for concurrent
     /// multi-threaded inference once training is complete.
     pub fn score(&self, x: &[f64]) -> Result<f64> {
-        if x.len() != self.n {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "KitNET expected feature vector of length {}, got {}",
-                self.n,
-                x.len()
-            )));
-        }
-        if let Some((idx, &bad)) = x.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            return Err(KitsuneError::InvalidParameter(format!(
-                "KitNET execute input contains non-finite value {bad} at index {idx}"
-            )));
-        }
+        self.validate_input(x, "execute")?;
+        self.score_unchecked(x)
+    }
+
+    fn score_unchecked(&self, x: &[f64]) -> Result<f64> {
         let fmap = self
             .feature_map
             .as_ref()
@@ -621,10 +620,10 @@ impl KitNET {
                     for (k, &idx) in cluster.iter().enumerate() {
                         xi[k] = x[idx];
                     }
-                    s_l1[a] = self.ensemble_layer[a].execute(&xi[..cluster.len()])?;
+                    s_l1[a] = self.ensemble_layer[a].execute_unchecked(&xi[..cluster.len()]);
                 } else {
                     let xi: Vec<f64> = cluster.iter().map(|&idx| x[idx]).collect();
-                    s_l1[a] = self.ensemble_layer[a].execute(&xi)?;
+                    s_l1[a] = self.ensemble_layer[a].execute_unchecked(&xi);
                 }
             }
             out_ae.execute(&s_l1[..fmap.len()])
@@ -634,7 +633,7 @@ impl KitNET {
             for (a, cluster) in fmap.iter().enumerate() {
                 xi.clear();
                 xi.extend(cluster.iter().map(|&idx| x[idx]));
-                s_l1.push(self.ensemble_layer[a].execute(&xi)?);
+                s_l1.push(self.ensemble_layer[a].execute_unchecked(&xi));
             }
             out_ae.execute(&s_l1)
         }
@@ -654,7 +653,7 @@ impl KitNET {
     }
 
     #[cfg(feature = "serde")]
-    pub(crate) fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         if self.n == 0 || self.m == 0 {
             return Err(KitsuneError::InvalidParameter(
                 "KitNET deserialized dimensions must be positive".into(),
@@ -682,14 +681,12 @@ impl KitNET {
                 "KitNET deserialized max_train_rmse must be non-negative and finite".into(),
             ));
         }
-        self.log_normal.validate()?;
         if let Some(ref fm) = self.fm {
             if fm.num_features() != self.n {
                 return Err(KitsuneError::InvalidParameter(
                     "KitNET deserialized CorClust dimensionality does not match n_features".into(),
                 ));
             }
-            fm.validate()?;
         }
 
         match self.feature_map.as_ref() {
@@ -702,7 +699,6 @@ impl KitNET {
                     ));
                 }
                 for (i, (ae, cluster)) in self.ensemble_layer.iter().zip(fmap.iter()).enumerate() {
-                    ae.validate()?;
                     if ae.n_visible() != cluster.len() {
                         return Err(KitsuneError::InvalidParameter(format!(
                             "KitNET deserialized ensemble autoencoder {i} n_visible={} does not match cluster size {}",
@@ -716,7 +712,6 @@ impl KitNET {
                         "KitNET deserialized state with feature_map is missing output_layer".into(),
                     )
                 })?;
-                out_ae.validate()?;
                 if out_ae.n_visible() != fmap.len() {
                     return Err(KitsuneError::InvalidParameter(format!(
                         "KitNET deserialized output_layer n_visible={} does not match ensemble size {}",
