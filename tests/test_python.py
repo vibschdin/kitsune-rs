@@ -96,14 +96,11 @@ def test_version_and_legacy_aliases() -> None:
     assert p.hiddenRatio == p.hidden_ratio == 0.5
     p.gracePeriod = 123
     assert p.grace_period == 123
-    ae = p.build()
+    ae = dA(p)
     assert ae.n_visible == 6
     assert ae.n_hidden == 3
     assert ae.n == 0
     assert ae.inGrace() is True
-    ae_direct = dA(p)
-    assert ae_direct.n_visible == 6
-    assert ae_direct.n_hidden == 3
 
     cc = corClust(2)
     cc.update([1.0, 2.0])

@@ -1247,32 +1247,6 @@ impl IncStatDB {
             None => [f64::NAN; 2],
         }
     }
-
-    /// Generates 1D feature header names matching `AfterImage.py::getHeaders_1D`.
-    pub fn get_headers_1d(&self, lambda: f64, has_id: bool) -> [String; 3] {
-        let lam = self.resolve_lambda(lambda);
-        let suffix = if has_id { "_0" } else { "" };
-        [
-            format!("{lam}_weight{suffix}"),
-            format!("{lam}_mean{suffix}"),
-            format!("{lam}_std{suffix}"),
-        ]
-    }
-
-    /// Generates 1D+2D feature header names (`ver = 2`) matching `AfterImage.py::getHeaders_1D2D`.
-    pub fn get_headers_1d2d(&self, lambda: f64) -> [String; 7] {
-        let lam = self.resolve_lambda(lambda);
-        let [h0, h1, h2] = self.get_headers_1d(lambda, true);
-        [
-            h0,
-            h1,
-            h2,
-            format!("{lam}_radius_0_1"),
-            format!("{lam}_magnitude_0_1"),
-            format!("{lam}_covariance_0_1"),
-            format!("{lam}_pcc_0_1"),
-        ]
-    }
 }
 
 #[cfg(feature = "serde")]

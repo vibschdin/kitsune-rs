@@ -159,7 +159,7 @@ where
 /// Online 3-layer tied-weight Denoising Autoencoder (`dA`).
 #[pyclass(name = "DenoisingAutoencoder", module = "kitsune_rs", subclass)]
 #[derive(Clone)]
-pub struct PyDenoisingAutoencoder {
+struct PyDenoisingAutoencoder {
     inner: DenoisingAutoencoder,
 }
 
@@ -297,7 +297,7 @@ impl PyDenoisingAutoencoder {
 /// Incremental correlative dimension clustering (`corClust`).
 #[pyclass(name = "CorClust", module = "kitsune_rs", subclass)]
 #[derive(Clone)]
-pub struct PyCorClust {
+struct PyCorClust {
     inner: CorClust,
 }
 
@@ -361,7 +361,7 @@ impl PyCorClust {
 /// Online log-normal distribution calibrator for RMSE anomaly scores (NDSS'18 Section IV-D-4).
 #[pyclass(name = "LogNormalCalibrator", module = "kitsune_rs", subclass)]
 #[derive(Clone)]
-pub struct PyLogNormalCalibrator {
+struct PyLogNormalCalibrator {
     inner: LogNormalCalibrator,
 }
 
@@ -420,8 +420,8 @@ impl PyLogNormalCalibrator {
 /// Online unsupervised autoencoder-ensemble anomaly detector (`KitNET`).
 #[pyclass(name = "KitNET", module = "kitsune_rs", subclass)]
 #[derive(Clone)]
-pub struct PyKitNET {
-    pub(crate) inner: KitNET,
+struct PyKitNET {
+    inner: KitNET,
 }
 
 #[pymethods]
@@ -698,7 +698,7 @@ impl PyKitNET {
 /// Damped incremental stream statistics database (`incStatDB`).
 #[pyclass(name = "IncStatDB", module = "kitsune_rs", subclass)]
 #[derive(Clone)]
-pub struct PyIncStatDB {
+struct PyIncStatDB {
     inner: IncStatDB,
 }
 
@@ -850,7 +850,7 @@ impl PyIncStatDB {
 /// Network channel damped incremental statistics engine (`netStat`).
 #[pyclass(name = "NetStat", module = "kitsune_rs", subclass)]
 #[derive(Clone)]
-pub struct PyNetStat {
+struct PyNetStat {
     inner: NetStat,
 }
 
@@ -1043,7 +1043,7 @@ impl PyNetStat {
 
 /// Streaming packet feature extractor (`FE` in `FeatureExtractor.py`).
 #[pyclass(name = "FeatureExtractor", module = "kitsune_rs", subclass)]
-pub struct PyFeatureExtractor {
+struct PyFeatureExtractor {
     inner: FeatureExtractor<PyPacketReader>,
 }
 
@@ -1185,7 +1185,7 @@ impl PyFeatureExtractor {
 
 /// End-to-end online network intrusion detection pipeline (`Kitsune`).
 #[pyclass(name = "Kitsune", module = "kitsune_rs", subclass)]
-pub struct PyKitsune {
+struct PyKitsune {
     inner: Kitsune<PyPacketReader>,
 }
 

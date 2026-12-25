@@ -63,7 +63,6 @@ python-source = "python"
 module-name = "kitsune_rs._kitsune_rs"
 no-default-features = true
 features = ["extension-module", "abi3", "serde", "cli"]
-exclude = ["target/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

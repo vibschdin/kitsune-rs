@@ -578,7 +578,7 @@ fn test_pcapng_idb_tsresol_and_tsoffset_and_close() {
     }
 
     let mut src = PacketSource::from_bytes(&out).unwrap();
-    let mut rec = PacketRecord::with_capacity();
+    let mut rec = PacketRecord::default();
     assert!(src.next_packet_into(&mut rec).unwrap());
     assert!((rec.timestamp - 1_700_000_000.5).abs() < 1e-6);
 
@@ -1480,7 +1480,7 @@ fn test_ipv6_ah_extension_header_and_cli_new_flags() {
 
     let pcap = encode_pcap(&[(1_700_000_000.0, frame)]);
     let mut src = PacketSource::from_bytes(&pcap).unwrap();
-    let mut rec = PacketRecord::with_capacity();
+    let mut rec = PacketRecord::default();
     assert!(src.next_packet_into(&mut rec).unwrap());
     assert_eq!(rec.src_ip, "2001:db8::1");
     assert_eq!(rec.dst_ip, "2001:db8::2");
@@ -1854,7 +1854,7 @@ fn test_streaming_short_read_auto_detection_and_broken_pipe() {
     }))
     .unwrap();
     assert_eq!(src_pcap.format(), CaptureFormat::Pcap);
-    let mut rec = PacketRecord::with_capacity();
+    let mut rec = PacketRecord::default();
     assert!(src_pcap.next_packet_into(&mut rec).unwrap());
     assert_eq!(rec.src_ip, "10.0.0.2");
     assert_eq!(rec.dst_proto, "443");

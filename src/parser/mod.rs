@@ -76,14 +76,8 @@ pub struct PacketRecord {
 }
 
 impl Default for PacketRecord {
-    fn default() -> Self {
-        Self::with_capacity()
-    }
-}
-
-impl PacketRecord {
     /// Creates a `PacketRecord` with pre-allocated field buffers for zero-allocation reuse.
-    pub fn with_capacity() -> Self {
+    fn default() -> Self {
         Self {
             src_mac: String::with_capacity(20),
             dst_mac: String::with_capacity(20),
@@ -96,7 +90,9 @@ impl PacketRecord {
             has_socket: false,
         }
     }
+}
 
+impl PacketRecord {
     #[inline]
     pub(crate) fn reset(&mut self, frame_len: u32, timestamp: f64) {
         self.src_mac.clear();
@@ -445,7 +441,7 @@ impl<R: BufRead> FeatureExtractor<R> {
             limit,
             cur_packet_idx: 0,
             nstat,
-            record: PacketRecord::with_capacity(),
+            record: PacketRecord::default(),
         }
     }
 

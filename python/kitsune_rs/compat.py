@@ -52,18 +52,6 @@ class dA_params:
     def hiddenRatio(self, value: float | None) -> None:
         self.hidden_ratio = value
 
-    def build(self) -> _DenoisingAutoencoder:
-        """Instantiate a ``DenoisingAutoencoder`` from these parameters."""
-        return _DenoisingAutoencoder(
-            n_visible=self.n_visible,
-            n_hidden=self.n_hidden,
-            lr=self.lr,
-            corruption_level=self.corruption_level,
-            grace_period=self.grace_period,
-            hidden_ratio=self.hidden_ratio,
-            seed=self.seed,
-        )
-
 
 FE = _FeatureExtractor
 netStat = _NetStat
