@@ -1925,3 +1925,92 @@ frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.
         );
     }
 }
+
+#[test]
+fn test_duplicate_lambdas_paper_self_2d_lookup_and_csv_escaping() {
+    // 1. Duplicate lambdas are rejected by NetStat::new and JSON deserialization
+    assert!(NetStat::new(Some(vec![1.0, 1.0]), 16, 4).is_err());
+    assert!(NetStat::new(Some(vec![5.0, 1.0, 0.1, 1.0]), 16, 4).is_err());
+    #[cfg(feature = "serde")]
+    {
+        let ns = NetStat::new(Some(vec![5.0, 1.0]), 16, 4).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&ns.to_json().unwrap()).unwrap();
+        val["lambdas"] = serde_json::json!([1.0, 1.0]);
+        assert!(NetStat::from_json(&val.to_string()).is_err());
+        assert!(serde_json::from_str::<NetStat>(&val.to_string()).is_err());
+    }
+
+    // 2. Paper mode get_2d_stats("A", "A") does not alias an ("A", "B") covariance
+    let mut db_paper = IncStatDB::new(16, None).unwrap();
+    db_paper.set_mode(AfterImageMode::Paper);
+    for (i, v) in [10.0, 20.0, 30.0, 40.0].into_iter().enumerate() {
+        let t = 1.0 + (i as f64) * 0.1;
+        db_paper.update_get_1d2d_stats("A", "B", t, v, 1.0).unwrap();
+        db_paper
+            .update_get_1d2d_stats("B", "A", t + 0.05, v * 2.0, 1.0)
+            .unwrap();
+    }
+    let ab = db_paper.get_2d_stats("A", "B", 1.0);
+    assert!(ab[0].is_finite() && ab[0] > 0.0);
+    let aa_missing = db_paper.get_2d_stats("A", "A", 1.0);
+    assert!(aa_missing[0].is_nan() && aa_missing[1].is_nan());
+    db_paper
+        .update_get_1d2d_stats("A", "A", 2.0, 50.0, 1.0)
+        .unwrap();
+    let aa_present = db_paper.get_2d_stats("A", "A", 1.0);
+    assert!(aa_present[0].is_finite() && aa_present[1].is_finite());
+
+    // Compat mode retains AfterImage.py cov_pcc behavior
+    let mut db_compat = IncStatDB::new(16, None).unwrap();
+    db_compat
+        .update_get_1d2d_stats("A", "B", 1.0, 10.0, 1.0)
+        .unwrap();
+    let compat_aa = db_compat.get_2d_stats("A", "A", 1.0);
+    assert!(compat_aa[0].is_finite());
+
+    // 3. CLI --output CSV quotes TSV fields containing commas or quotes (RFC 4180)
+    #[cfg(feature = "cli")]
+    {
+        use kitsune_rs::cli::{run_with_io, CliOutcome};
+        use std::io;
+
+        let tsv = "\
+frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst
+1700000000.1\t64\t00:11:22:33:44:55\t66:77:88:99:aa:bb\t10.0.0.1,10.0.0.2\t\"10.0.0.3\"\t50000\t443\t\t\t\t\t\t\t\t\t\t\t
+";
+        let csv_path = std::env::temp_dir().join(format!(
+            "kitsune_rs_csv_escape_test_{}.csv",
+            std::process::id()
+        ));
+        let mut stdin = io::Cursor::new(tsv.as_bytes());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut never_interrupt = || false;
+        let outcome = run_with_io(
+            [
+                "kitsune",
+                "run",
+                "-",
+                "--fm-grace",
+                "1",
+                "--ad-grace",
+                "1",
+                "--output",
+                csv_path.to_str().unwrap(),
+                "--quiet",
+            ],
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+            &mut never_interrupt,
+        );
+        assert_eq!(outcome, CliOutcome::Exit(0));
+        let content = std::fs::read_to_string(&csv_path).unwrap();
+        let _ = std::fs::remove_file(&csv_path);
+        let row = content.lines().nth(1).expect("CSV data row");
+        assert!(
+            row.contains(",\"10.0.0.1,10.0.0.2\",50000,\"\"\"10.0.0.3\"\"\",443,"),
+            "unexpected CSV row: {row}"
+        );
+    }
+}

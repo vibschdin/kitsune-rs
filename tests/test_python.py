@@ -1150,3 +1150,152 @@ def test_cli_streaming_short_reads_broken_pipe_and_interrupts(
                 for pipe in (proc.stdin, proc.stdout, proc.stderr):
                     if pipe is not None:
                         pipe.close()
+
+
+def test_audit_regressions_lambdas_limits_fe_eviction_csv_and_signals(
+    tmp_path: Path,
+) -> None:
+    import csv
+    import math
+    import signal
+
+    from kitsune_rs._cli import main as cli_main
+
+    pcap_path = _make_synthetic_pcap(tmp_path / "reg.pcap", n_benign=20, n_attack=0)
+
+    # 1. Duplicate lambdas rejected in NetStat, FeatureExtractor, Kitsune, and CLI
+    with pytest.raises(ValueError, match="duplicate"):
+        NetStat(lambdas=[1.0, 1.0])
+    with pytest.raises(ValueError, match="duplicate"):
+        FeatureExtractor(pcap_path, lambdas=[5.0, 1.0, 5.0])
+    with pytest.raises(ValueError, match="duplicate"):
+        Kitsune(pcap_path, lambdas=[0.5, 0.5])
+    assert cli_main(["extract", str(pcap_path), "--lambdas", "1,1"]) == 1
+
+    # 2. Paper mode IncStatDB.get_2d_stats(A, A) does not alias (A, B)
+    db_paper = IncStatDB(mode="paper")
+    for i, val in enumerate([10.0, 20.0, 30.0, 40.0]):
+        db_paper.update_get_1d2d_stats("A", "B", 1.0 + i * 0.1, val, 1.0)
+        db_paper.update_get_1d2d_stats("B", "A", 1.05 + i * 0.1, val * 2.0, 1.0)
+    ab = db_paper.get_2d_stats("A", "B", 1.0)
+    assert math.isfinite(ab[0]) and ab[0] > 0.0
+    aa = db_paper.get_2d_stats("A", "A", 1.0)
+    assert math.isnan(aa[0]) and math.isnan(aa[1])
+
+    # 3. NetStat(host_limit=H, evict_on_full=True) applies linear anti-DoS cap,
+    #    while Kitsune-py netStat() / HostLimit / HostSimplexLimit defaults stay intact
+    ns_lin = NetStat(host_limit=16, evict_on_full=True, mode="paper")
+    for i in range(600):
+        ns_lin.update_get_stats(
+            0,
+            "00:11:22:33:44:55",
+            "aa:bb:cc:dd:ee:ff",
+            f"10.0.{i >> 8}.{i & 0xFF}",
+            str(10000 + i),
+            "10.0.0.1",
+            "80",
+            64.0,
+            i * 0.001,
+        )
+    assert ns_lin.total_entries <= 560
+
+    ns_compat_default = netStat()
+    assert ns_compat_default.channel_limit == 255
+    ns_explicit_simplex = NetStat(
+        host_limit=16, host_simplex_limit=1000, evict_on_full=True, mode="paper"
+    )
+    assert ns_explicit_simplex.channel_limit == 256
+    # Consistent snake_case > CamelCase alias precedence
+    assert NetStat(host_limit=10, HostLimit=20).channel_limit == 10
+    assert NetStat(HostLimit=20).channel_limit == 20
+
+    # 4. parse_limit rejects negative / NaN / -inf / fractional values,
+    #    while preserving None, +inf, non-negative ints, and Kitsune-py 10**33 limits
+    for bad_lim in (-1, -5.0, float("-inf"), float("nan"), 1.5):
+        with pytest.raises(ValueError):
+            IncStatDB(limit=bad_lim)
+        with pytest.raises(ValueError):
+            FeatureExtractor(pcap_path, limit=bad_lim)
+        with pytest.raises(ValueError):
+            Kitsune(pcap_path, limit=bad_lim)
+    assert len(IncStatDB(limit=10**33)) == 0
+    assert len(IncStatDB(limit=float("inf"))) == 0
+    assert len(FeatureExtractor(pcap_path, limit=3.0).extract_all()) == 3
+
+    # 5. FeatureExtractor (standalone & live Kitsune.FE) exposes max_entries & cleanup
+    with FeatureExtractor(pcap_path, max_entries=100, evict_on_full=True) as fe_managed:
+        assert fe_managed.max_entries == 100
+        assert fe_managed.get_next_vector().shape == (100,)
+        fe_managed.set_max_entries(150)
+        assert fe_managed.max_entries == 150
+        assert fe_managed.clean_old_records(1e-3, 1e12) > 0
+        assert fe_managed.total_entries == 0
+
+    with Kitsune(
+        pcap_path, fm_grace_period=4, ad_grace_period=4, max_entries=120
+    ) as k_managed:
+        assert k_managed.FE.max_entries == k_managed.max_entries == 120
+        assert k_managed.proc_next_packet() == 0.0
+        k_managed.FE.set_max_entries(200)
+        assert k_managed.max_entries == 200
+        assert k_managed.FE.clean_old_records(1e-3, 1e12) > 0
+        assert k_managed.total_entries == 0
+
+    # 6. CLI --output CSV quotes TSV fields containing commas and quotes
+    tsv_path = tmp_path / "special.tsv"
+    csv_path = tmp_path / "special.csv"
+    tsv_path.write_text(
+        "frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\t"
+        "tcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\t"
+        "icmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\t"
+        "arp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst\n"
+        "1700000000.1\t64\t00:11:22:33:44:55\t66:77:88:99:aa:bb\t"
+        '10.0.0.1,10.0.0.2\t"10.0.0.3"\t50000\t443\t\t\t\t\t\t\t\t\t\t\t\n',
+        encoding="utf-8",
+    )
+    assert (
+        cli_main(
+            [
+                "run",
+                str(tsv_path),
+                "--fm-grace",
+                "1",
+                "--ad-grace",
+                "1",
+                "--output",
+                str(csv_path),
+                "--quiet",
+            ]
+        )
+        == 0
+    )
+    with csv_path.open("r", encoding="utf-8", newline="") as f:
+        parsed_rows = list(csv.reader(f))
+    assert len(parsed_rows) == 2
+    assert len(parsed_rows[1]) == 8
+    assert parsed_rows[1][3] == "10.0.0.1,10.0.0.2"
+    assert parsed_rows[1][5] == '"10.0.0.3"'
+
+    # 7. GIL-detached batch processing honors Python signals (Ctrl-C / SIGALRM)
+    if hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"):
+        prev_handler = signal.getsignal(signal.SIGALRM)
+
+        def _raise_interrupt(_signum: int, _frame: object) -> None:
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGALRM, _raise_interrupt)
+        try:
+            kn_sig = KitNET(
+                10,
+                max_autoencoder_size=10,
+                fm_grace_period=200,
+                ad_grace_period=200_000,
+                feature_map=[list(range(10))],
+            )
+            big_batch = np.ones((200_000, 10), dtype=np.float64)
+            signal.setitimer(signal.ITIMER_REAL, 0.005)
+            with pytest.raises(KeyboardInterrupt):
+                kn_sig.process_batch(big_batch)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+            signal.signal(signal.SIGALRM, prev_handler)

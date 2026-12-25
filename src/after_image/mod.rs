@@ -260,7 +260,12 @@ impl IncStatCov {
         if self.w3 == 0.0 {
             0.0
         } else {
-            self.cf3 / self.w3
+            let c = self.cf3 / self.w3;
+            if c.is_finite() {
+                c
+            } else {
+                0.0
+            }
         }
     }
 }
@@ -1012,7 +1017,16 @@ impl IncStatDB {
         match self.mode {
             AfterImageMode::Compat => {
                 let cov_val = self.cov(cov_idx).cov();
-                let pcc = if ss != 0.0 { cov_val / ss } else { 0.0 };
+                let pcc = if ss != 0.0 {
+                    let raw = cov_val / ss;
+                    if raw.is_finite() {
+                        raw
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 [cov_val, pcc]
             }
             AfterImageMode::Paper => {
@@ -1236,12 +1250,14 @@ impl IncStatDB {
         ) else {
             return [f64::NAN; 2];
         };
-        let found = self
-            .stat(idx1)
-            .covs
-            .iter()
-            .copied()
-            .find(|&c| self.cov(c).stats[0] == idx2 || self.cov(c).stats[1] == idx2);
+        let found = self.stat(idx1).covs.iter().copied().find(|&c| {
+            let pair = self.cov(c).stats;
+            if self.mode == AfterImageMode::Paper && idx1 == idx2 {
+                pair == [idx1, idx1]
+            } else {
+                pair[0] == idx2 || pair[1] == idx2
+            }
+        });
         match found {
             Some(cov_idx) => self.cov_stats1(cov_idx),
             None => [f64::NAN; 2],
@@ -1335,5 +1351,29 @@ mod tests {
         assert_eq!(stat.mean(), 0.0);
         assert_eq!(stat.var(), 0.0);
         assert_eq!(stat.var_stable(), 0.0);
+    }
+
+    #[test]
+    fn compat_cov_and_pcc_guard_against_non_finite_overflow() {
+        let mut db = IncStatDB::new(16, None).unwrap();
+        let idx0 = db
+            .register_with_protected("a", 1.0, 0.0, false, None)
+            .unwrap();
+        let idx1 = db
+            .register_with_protected("b", 1.0, 0.0, false, Some(idx0))
+            .unwrap();
+        let cov_idx = db.get_or_create_cov_for_indices(idx0, idx1, 0.0);
+        db.cov_mut(cov_idx).cf3 = 1e100;
+        db.cov_mut(cov_idx).w3 = 1.0;
+
+        // Degenerate subnormal variance where cov / (std0 * std1) overflows f64 -> guarded to 0.0
+        let [cov_val, pcc] = db.cov_stats1_from_vars(cov_idx, 1e-250, 1e-250);
+        assert!(cov_val.is_finite());
+        assert_eq!(pcc, 0.0);
+
+        // Overflowing cov = cf3 / w3 -> guarded to 0.0
+        db.cov_mut(cov_idx).cf3 = f64::MAX;
+        db.cov_mut(cov_idx).w3 = 1e-10;
+        assert_eq!(db.cov(cov_idx).cov(), 0.0);
     }
 }

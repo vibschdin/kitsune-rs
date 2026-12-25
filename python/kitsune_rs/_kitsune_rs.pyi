@@ -213,8 +213,8 @@ class NetStat:
     def __new__(
         cls,
         lambdas: Sequence[float] | float | None = None,
-        host_limit: int = 255,
-        host_simplex_limit: int = 1000,
+        host_limit: int | None = None,
+        host_simplex_limit: int | None = None,
         *,
         Lambdas: Sequence[float] | float | None = None,
         HostLimit: int | None = None,
@@ -299,6 +299,10 @@ class FeatureExtractor:
     def mode(self) -> FeatureModeStr: ...
     @property
     def total_entries(self) -> int: ...
+    @property
+    def max_entries(self) -> int | None: ...
+    def set_max_entries(self, max_entries: int | None) -> None: ...
+    def clean_old_records(self, cutoff_weight: float, cur_time: float) -> int: ...
     @property
     def packets_processed(self) -> int: ...
     @property

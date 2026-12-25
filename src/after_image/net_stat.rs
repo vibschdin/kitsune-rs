@@ -63,8 +63,27 @@ impl Default for NetStat {
 }
 
 impl NetStat {
+    fn validate_lambdas(lambdas: &[f64], context: &str) -> Result<()> {
+        for (i, &lam) in lambdas.iter().enumerate() {
+            if !lam.is_finite() || lam <= 0.0 {
+                return Err(KitsuneError::InvalidParameter(format!(
+                    "{context} lambda must be a positive finite number, got {lam}"
+                )));
+            }
+            if lambdas[..i]
+                .iter()
+                .any(|&prev| prev.to_bits() == lam.to_bits())
+            {
+                return Err(KitsuneError::InvalidParameter(format!(
+                    "{context} lambdas must not contain duplicate values (duplicate {lam})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Creates a `NetStat` instance with custom `lambdas`, `host_limit`, and `host_simplex_limit`,
-    /// validating that every custom decay factor λ is finite and strictly positive.
+    /// validating that every custom decay factor λ is finite, strictly positive, and unique.
     ///
     /// Uses saturating arithmetic on limits so large limits (such as `100_000_000_000` in
     /// `FeatureExtractor.py`) never overflow `usize`.
@@ -74,13 +93,7 @@ impl NetStat {
         host_simplex_limit: usize,
     ) -> Result<Self> {
         if let Some(ref v) = lambdas {
-            for &lam in v {
-                if !lam.is_finite() || lam <= 0.0 {
-                    return Err(KitsuneError::InvalidParameter(format!(
-                        "AfterImage decay factor lambda must be a positive finite number, got {lam}"
-                    )));
-                }
-            }
+            Self::validate_lambdas(v, "AfterImage decay factor")?;
         }
         Ok(Self::new_unchecked(lambdas, host_limit, host_simplex_limit))
     }
@@ -736,13 +749,7 @@ impl NetStat {
                 "NetStat deserialized lambdas cannot be empty".into(),
             ));
         }
-        for &lam in &self.lambdas {
-            if !lam.is_finite() || lam <= 0.0 {
-                return Err(KitsuneError::InvalidParameter(format!(
-                    "NetStat deserialized lambda must be positive and finite, got {lam}"
-                )));
-            }
-        }
+        Self::validate_lambdas(&self.lambdas, "NetStat deserialized")?;
         if !self.cutoff_weight.is_finite() || self.cutoff_weight < 0.0 {
             return Err(KitsuneError::InvalidParameter(format!(
                 "NetStat deserialized cutoff_weight must be finite and non-negative, got {}",

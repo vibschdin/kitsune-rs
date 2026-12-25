@@ -62,6 +62,30 @@ fn write_text_file(path: &Path, content: &str) -> PyResult<()> {
     std::fs::write(path, content).map_err(|e| PyIOError::new_err(e.to_string()))
 }
 
+const BATCH_SIGNAL_STRIDE: usize = 256;
+
+enum BatchError {
+    Kitsune(KitsuneError),
+    Py(PyErr),
+}
+
+impl BatchError {
+    fn into_py_err(self) -> PyErr {
+        match self {
+            Self::Kitsune(err) => to_py_err(err),
+            Self::Py(err) => err,
+        }
+    }
+}
+
+#[inline]
+fn check_batch_signals(iter: usize) -> std::result::Result<(), BatchError> {
+    if iter > 0 && (iter & (BATCH_SIGNAL_STRIDE - 1)) == 0 {
+        Python::attach(|py| py.check_signals()).map_err(BatchError::Py)?;
+    }
+    Ok(())
+}
+
 fn parse_limit(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
     let Some(any) = obj else {
         return Ok(None);
@@ -69,17 +93,30 @@ fn parse_limit(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
     if any.is_none() {
         return Ok(None);
     }
-    if let Ok(i) = any.extract::<isize>() {
-        return Ok(if i < 0 { None } else { Some(i as usize) });
+    if let Ok(i) = any.extract::<i128>() {
+        if i < 0 {
+            return Err(PyValueError::new_err(
+                "limit must be a non-negative integer, float('inf'), or None",
+            ));
+        }
+        return Ok(usize::try_from(i).ok());
     }
     if let Ok(f) = any.extract::<f64>() {
-        if f.is_infinite() || f.is_nan() || f < 0.0 {
+        if f.is_infinite() && f.is_sign_positive() {
+            return Ok(None);
+        }
+        if !f.is_finite() || f < 0.0 || f.fract() != 0.0 {
+            return Err(PyValueError::new_err(
+                "limit must be a non-negative integer, float('inf'), or None",
+            ));
+        }
+        if f >= (usize::MAX as f64) {
             return Ok(None);
         }
         return Ok(Some(f as usize));
     }
     Err(PyValueError::new_err(
-        "limit must be an integer, float('inf'), or None",
+        "limit must be a non-negative integer, float('inf'), or None",
     ))
 }
 
@@ -147,11 +184,14 @@ where
         .detach(|| {
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
-                out.push(step(detector, &flat[r * cols..(r + 1) * cols])?);
+                check_batch_signals(r)?;
+                out.push(
+                    step(detector, &flat[r * cols..(r + 1) * cols]).map_err(BatchError::Kitsune)?,
+                );
             }
-            Ok::<Vec<f64>, KitsuneError>(out)
+            Ok::<Vec<f64>, BatchError>(out)
         })
-        .map_err(to_py_err)?;
+        .map_err(BatchError::into_py_err)?;
 
     Ok(PyArray1::from_vec(py, scores))
 }
@@ -859,8 +899,8 @@ impl PyNetStat {
     #[new]
     #[pyo3(signature = (
         lambdas = None,
-        host_limit = 255,
-        host_simplex_limit = 1000,
+        host_limit = None,
+        host_simplex_limit = None,
         *,
         Lambdas = None,
         HostLimit = None,
@@ -874,8 +914,8 @@ impl PyNetStat {
     #[allow(clippy::too_many_arguments, non_snake_case)]
     fn new(
         lambdas: Option<&Bound<'_, PyAny>>,
-        host_limit: usize,
-        host_simplex_limit: usize,
+        host_limit: Option<usize>,
+        host_simplex_limit: Option<usize>,
         Lambdas: Option<&Bound<'_, PyAny>>,
         HostLimit: Option<usize>,
         HostSimplexLimit: Option<usize>,
@@ -887,12 +927,14 @@ impl PyNetStat {
     ) -> PyResult<Self> {
         let lam = parse_lambdas(lambdas.or(Lambdas))?;
         let parsed_mode = AfterImageMode::parse(mode).map_err(to_py_err)?;
+        let resolved_host_limit = host_limit.or(HostLimit).unwrap_or(255);
+        let resolved_simplex_limit = host_simplex_limit.or(HostSimplexLimit);
         let cfg = KitsuneConfig {
             lambdas: lam,
             feature_mode: parsed_mode,
             max_entries,
-            host_limit: Some(HostLimit.unwrap_or(host_limit)),
-            host_simplex_limit: Some(HostSimplexLimit.unwrap_or(host_simplex_limit)),
+            host_limit: Some(resolved_host_limit),
+            host_simplex_limit: resolved_simplex_limit,
             cleanup_interval,
             cutoff_weight,
             evict_on_full,
@@ -1148,6 +1190,28 @@ impl PyFeatureExtractor {
         self.with_fe(py, |fe| fe.net_stat().total_entries())
     }
 
+    #[getter]
+    fn max_entries(&self, py: Python<'_>) -> PyResult<Option<usize>> {
+        self.with_fe(py, |fe| fe.net_stat().max_entries())
+    }
+
+    /// Sets or clears a hard global entry cap (`>= 7`) across all underlying AfterImage tables.
+    fn set_max_entries(&mut self, py: Python<'_>, max_entries: Option<usize>) -> PyResult<()> {
+        self.with_fe_mut(py, |fe| fe.set_max_entries(max_entries))?
+            .map_err(to_py_err)
+    }
+
+    /// Decays all tracked AfterImage stream tables to `cur_time` and removes records with
+    /// `weight <= cutoff_weight`. Returns the total number of 1D entries evicted.
+    fn clean_old_records(
+        &mut self,
+        py: Python<'_>,
+        cutoff_weight: f64,
+        cur_time: f64,
+    ) -> PyResult<usize> {
+        self.with_fe_mut(py, |fe| fe.clean_old_records(cutoff_weight, cur_time))
+    }
+
     /// Returns the number of features produced per packet (`20 * L` in `compat`, `23 * L` in
     /// `paper`; `100` / `115` for the default 5 λ windows).
     fn get_num_features(&self, py: Python<'_>) -> PyResult<usize> {
@@ -1212,13 +1276,17 @@ impl PyFeatureExtractor {
                     let mut flat = Vec::new();
                     let mut row_buf = vec![0.0; n_feat];
                     let mut count = 0usize;
-                    while fe.next_vector_into(&mut row_buf)? {
+                    while fe
+                        .next_vector_into(&mut row_buf)
+                        .map_err(BatchError::Kitsune)?
+                    {
                         flat.extend_from_slice(&row_buf);
                         count += 1;
+                        check_batch_signals(count)?;
                     }
-                    Ok::<(usize, Vec<f64>), KitsuneError>((count, flat))
+                    Ok::<(usize, Vec<f64>), BatchError>((count, flat))
                 })
-                .map_err(to_py_err)?;
+                .map_err(BatchError::into_py_err)?;
             Ok::<(usize, usize, Vec<f64>), PyErr>((rows, n_feat, flat))
         })??;
 
@@ -1443,22 +1511,32 @@ impl PyKitsune {
         let scores = py
             .detach(|| {
                 let mut out = Vec::with_capacity(batch_size.min(65536));
-                for _ in 0..batch_size {
-                    match kitsune.proc_next_packet()? {
+                for i in 0..batch_size {
+                    check_batch_signals(i)?;
+                    match kitsune.proc_next_packet().map_err(BatchError::Kitsune)? {
                         Some(r) => out.push(r),
                         None => break,
                     }
                 }
-                Ok::<Vec<f64>, KitsuneError>(out)
+                Ok::<Vec<f64>, BatchError>(out)
             })
-            .map_err(to_py_err)?;
+            .map_err(BatchError::into_py_err)?;
         Ok(PyArray1::from_vec(py, scores))
     }
 
     /// Processes all remaining packets in Rust (releasing the GIL) and returns a 1D NumPy `float64` array.
     fn process_all<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let kitsune = &mut self.inner;
-        let scores = py.detach(|| kitsune.process_all()).map_err(to_py_err)?;
+        let scores = py
+            .detach(|| {
+                let mut out = Vec::new();
+                while let Some(r) = kitsune.proc_next_packet().map_err(BatchError::Kitsune)? {
+                    out.push(r);
+                    check_batch_signals(out.len())?;
+                }
+                Ok::<Vec<f64>, BatchError>(out)
+            })
+            .map_err(BatchError::into_py_err)?;
         Ok(PyArray1::from_vec(py, scores))
     }
 

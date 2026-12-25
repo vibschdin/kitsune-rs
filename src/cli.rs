@@ -267,6 +267,21 @@ fn parse_lambdas_arg(raw: Option<&str>) -> crate::Result<Option<Vec<f64>>> {
     Ok(Some(out))
 }
 
+fn write_csv_field<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
+    if s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r')) {
+        w.write_all(b"\"")?;
+        for (i, chunk) in s.split('"').enumerate() {
+            if i > 0 {
+                w.write_all(b"\"\"")?;
+            }
+            w.write_all(chunk.as_bytes())?;
+        }
+        w.write_all(b"\"")
+    } else {
+        w.write_all(s.as_bytes())
+    }
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -603,17 +618,15 @@ fn execute_pipeline<R: BufRead>(
         let meta = kitsune.feature_extractor().last_packet();
 
         if let Some(w) = csv_writer.as_mut() {
-            writeln!(
-                w,
-                "{idx},{:.9},{},{},{},{},{},{:.10}",
-                meta.timestamp,
-                meta.frame_len,
-                meta.src_ip,
-                meta.src_proto,
-                meta.dst_ip,
-                meta.dst_proto,
-                rmse
-            )?;
+            write!(w, "{idx},{:.9},{},", meta.timestamp, meta.frame_len)?;
+            write_csv_field(w, &meta.src_ip)?;
+            w.write_all(b",")?;
+            write_csv_field(w, &meta.src_proto)?;
+            w.write_all(b",")?;
+            write_csv_field(w, &meta.dst_ip)?;
+            w.write_all(b",")?;
+            write_csv_field(w, &meta.dst_proto)?;
+            writeln!(w, ",{rmse:.10}")?;
         }
 
         if was_executing {
