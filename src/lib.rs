@@ -450,6 +450,13 @@ impl<R: BufRead> Kitsune<R> {
         &self.fe
     }
 
+    /// Mutable reference to the underlying [`FeatureExtractor`] for live Python `Kitsune.FE` views.
+    #[cfg(feature = "python")]
+    #[inline]
+    pub(crate) fn feature_extractor_mut(&mut self) -> &mut FeatureExtractor<R> {
+        &mut self.fe
+    }
+
     /// Immutable reference to the underlying [`KitNET`] anomaly detector.
     #[inline]
     pub fn anom_detector(&self) -> &KitNET {

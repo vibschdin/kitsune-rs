@@ -166,6 +166,11 @@ def test_kitsune_drop_in_and_batch_api(tmp_path: Path) -> None:
     assert k1.AnomDetector.FM_grace_period == 30
     assert k1.AnomDetector.AD_grace_period == 60
     assert k1.AnomDetector.v == k1.feature_map
+    assert isinstance(k1.FE, FeatureExtractor)
+    assert isinstance(k1.FE, FE)
+    assert k1.FE.curPacketIndx == k1.packets_processed == 145
+    assert k1.FE.get_num_features() == k1.num_features == 100
+    assert k1.FE.get_headers() == k1.FE.nstat.getNetStatHeaders()
 
     # 2. High-speed zero-overhead Rust `process_all()`
     k2 = Kitsune(
@@ -303,6 +308,11 @@ def test_fe_and_netstat_compat(tmp_path: Path) -> None:
     first = fe.get_next_vector()
     assert first.shape == (100,)
     assert fe.curPacketIndx == fe.packets_processed == 1
+    assert isinstance(fe.nstat, NetStat)
+    assert (
+        fe.nstat.total_entries == fe.clone_net_stat().total_entries == fe.total_entries
+    )
+    assert fe.nstat.getNetStatHeaders() == fe.get_headers()
     rest = fe.extract_all()
     assert rest.shape == (9, 100)
     assert fe.curPacketIndx == 10
@@ -348,6 +358,64 @@ def test_fe_and_netstat_compat(tmp_path: Path) -> None:
     # FeatureExtractor context manager closes cleanly
     with FE(str(pcap_path)) as fe_ctx:
         assert fe_ctx.get_next_vector().shape == (100,)
+
+
+def test_kitsune_fe_live_view(tmp_path: Path) -> None:
+    import gc
+    import weakref
+
+    pcap_path = _make_synthetic_pcap(tmp_path / "fe_view.pcap", n_benign=12, n_attack=0)
+
+    k = Kitsune(pcap_path, fm_grace_period=4, ad_grace_period=4)
+    fe_view = k.FE
+    assert isinstance(fe_view, FeatureExtractor)
+    assert isinstance(fe_view, FE)
+    assert fe_view.format == k.format == "pcap"
+    assert fe_view.mode == k.mode == "compat"
+    assert fe_view.get_num_features() == k.num_features == 100
+    assert fe_view.curPacketIndx == fe_view.packets_processed == 0
+
+    # Advancing Kitsune updates the live FE view immediately
+    assert k.proc_next_packet() == 0.0
+    assert fe_view.curPacketIndx == fe_view.packets_processed == 1
+    assert fe_view.total_entries == k.total_entries > 0
+    assert isinstance(fe_view.nstat, NetStat)
+    assert fe_view.nstat.total_entries == fe_view.clone_net_stat().total_entries
+    assert fe_view.nstat.getNetStatHeaders() == fe_view.get_headers()
+
+    # Advancing FE view directly reads from the exact same underlying packet stream
+    vec = fe_view.get_next_vector()
+    assert vec.shape == (100,)
+    assert k.packets_processed == k.curPacketIndx == fe_view.curPacketIndx == 2
+
+    # Draining remaining packets via FE.extract_all() exhausts Kitsune's stream too
+    rest = fe_view.extract_all()
+    assert rest.shape == (10, 100)
+    assert k.packets_processed == fe_view.curPacketIndx == 12
+    assert len(fe_view.get_next_vector()) == 0
+    assert k.next_packet() is None
+    assert k.proc_next_packet() == -1.0
+
+    # Closing via FE view (including context manager) closes the Kitsune stream
+    k2 = Kitsune(pcap_path, mode="paper", fm_grace_period=4, ad_grace_period=4)
+    assert k2.FE.mode == "paper"
+    assert k2.FE.get_num_features() == 115
+    with k2.FE as fe_ctx:
+        assert fe_ctx.get_next_vector().shape == (115,)
+    assert k2.next_packet() is None
+    assert k2.FE.curPacketIndx == k2.packets_processed == 1
+    assert k2.FE.nstat.total_entries > 0
+
+    # Cyclic reference between a Kitsune subclass and its FE view is GC-collected
+    class SubKitsune(Kitsune):
+        pass
+
+    sub = SubKitsune(pcap_path, fm_grace_period=4, ad_grace_period=4)
+    sub.cached_fe = sub.FE  # type: ignore[attr-defined]
+    ref = weakref.ref(sub)
+    del sub
+    gc.collect()
+    assert ref() is None
     assert len(fe_ctx.get_next_vector()) == 0
 
     for bad_lam in ([0.0], [-0.5], [float("nan")], [float("inf")]):

@@ -1041,10 +1041,52 @@ impl PyNetStat {
     }
 }
 
+enum PyFeatureExtractorInner {
+    Owned(Box<FeatureExtractor<PyPacketReader>>),
+    Attached(Py<PyKitsune>),
+    Detached,
+}
+
 /// Streaming packet feature extractor (`FE` in `FeatureExtractor.py`).
 #[pyclass(name = "FeatureExtractor", module = "kitsune_rs", subclass)]
 struct PyFeatureExtractor {
-    inner: FeatureExtractor<PyPacketReader>,
+    inner: PyFeatureExtractorInner,
+}
+
+impl PyFeatureExtractor {
+    fn with_fe<T>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&FeatureExtractor<PyPacketReader>) -> T,
+    ) -> PyResult<T> {
+        match &self.inner {
+            PyFeatureExtractorInner::Owned(fe) => Ok(f(fe)),
+            PyFeatureExtractorInner::Attached(parent) => {
+                let guard = parent.try_borrow(py)?;
+                Ok(f(guard.inner.feature_extractor()))
+            }
+            PyFeatureExtractorInner::Detached => Err(PyRuntimeError::new_err(
+                "FeatureExtractor view has been detached",
+            )),
+        }
+    }
+
+    fn with_fe_mut<T>(
+        &mut self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut FeatureExtractor<PyPacketReader>) -> T,
+    ) -> PyResult<T> {
+        match &mut self.inner {
+            PyFeatureExtractorInner::Owned(fe) => Ok(f(fe)),
+            PyFeatureExtractorInner::Attached(parent) => {
+                let mut guard = parent.try_borrow_mut(py)?;
+                Ok(f(guard.inner.feature_extractor_mut()))
+            }
+            PyFeatureExtractorInner::Detached => Err(PyRuntimeError::new_err(
+                "FeatureExtractor view has been detached",
+            )),
+        }
+    }
 }
 
 #[pymethods]
@@ -1091,51 +1133,71 @@ impl PyFeatureExtractor {
             ..Default::default()
         };
         let inner = open_feature_extractor(&file_path, format, &cfg)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: PyFeatureExtractorInner::Owned(Box::new(inner)),
+        })
     }
 
     #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.net_stat().mode().as_str()
+    fn mode(&self, py: Python<'_>) -> PyResult<&'static str> {
+        self.with_fe(py, |fe| fe.net_stat().mode().as_str())
     }
 
     #[getter]
-    fn total_entries(&self) -> usize {
-        self.inner.net_stat().total_entries()
+    fn total_entries(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_fe(py, |fe| fe.net_stat().total_entries())
     }
 
     /// Returns the number of features produced per packet (`20 * L` in `compat`, `23 * L` in
     /// `paper`; `100` / `115` for the default 5 λ windows).
-    fn get_num_features(&self) -> usize {
-        self.inner.num_features()
+    fn get_num_features(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_fe(py, FeatureExtractor::num_features)
     }
 
     /// Returns the ordered list of AfterImage feature column names.
-    fn get_headers(&self) -> Vec<String> {
-        self.inner.feature_headers()
+    fn get_headers(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        self.with_fe(py, FeatureExtractor::feature_headers)
     }
 
     #[getter]
-    fn format(&self) -> &'static str {
-        self.inner.format().as_str()
+    fn format(&self, py: Python<'_>) -> PyResult<&'static str> {
+        self.with_fe(py, |fe| fe.format().as_str())
     }
 
     #[getter]
-    fn packets_processed(&self) -> usize {
-        self.inner.packets_processed()
+    fn packets_processed(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_fe(py, FeatureExtractor::packets_processed)
     }
 
     /// Legacy `FeatureExtractor.py` alias for `packets_processed`.
     #[getter]
     #[pyo3(name = "curPacketIndx")]
-    fn packets_processed_compat(&self) -> usize {
-        self.inner.packets_processed()
+    fn packets_processed_compat(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_fe(py, FeatureExtractor::packets_processed)
+    }
+
+    /// Returns a cloned snapshot of the underlying AfterImage `NetStat` engine.
+    ///
+    /// Mutations to the returned object do not affect this live `FeatureExtractor`.
+    fn clone_net_stat(&self, py: Python<'_>) -> PyResult<PyNetStat> {
+        self.with_fe(py, |fe| PyNetStat {
+            inner: fe.net_stat().clone(),
+        })
+    }
+
+    /// Legacy `FeatureExtractor.py` alias returning a cloned snapshot of the live `NetStat` engine.
+    #[getter]
+    fn nstat(&self, py: Python<'_>) -> PyResult<PyNetStat> {
+        self.clone_net_stat(py)
     }
 
     /// Returns the next packet's feature vector (`100`-dim in `compat`, `115`-dim in
     /// `paper` for default lambdas) as a 1D NumPy array, or an empty 1D NumPy array at EOF.
     fn get_next_vector<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        match self.inner.next_vector().map_err(to_py_err)? {
+        let next = self
+            .with_fe_mut(py, FeatureExtractor::next_vector)?
+            .map_err(to_py_err)?;
+        match next {
             Some(vec) => Ok(PyArray1::from_vec(py, vec)),
             None => Ok(PyArray1::from_vec(py, Vec::new())),
         }
@@ -1143,20 +1205,22 @@ impl PyFeatureExtractor {
 
     /// Extracts all remaining packets in Rust (releasing the GIL) and returns a 2D `(M, F)` NumPy array.
     fn extract_all<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let n_feat = self.inner.num_features();
-        let fe = &mut self.inner;
-        let (rows, flat) = py
-            .detach(|| {
-                let mut flat = Vec::new();
-                let mut row_buf = vec![0.0; n_feat];
-                let mut count = 0usize;
-                while fe.next_vector_into(&mut row_buf)? {
-                    flat.extend_from_slice(&row_buf);
-                    count += 1;
-                }
-                Ok::<(usize, Vec<f64>), KitsuneError>((count, flat))
-            })
-            .map_err(to_py_err)?;
+        let (rows, n_feat, flat) = self.with_fe_mut(py, |fe| {
+            let n_feat = fe.num_features();
+            let (rows, flat) = py
+                .detach(|| {
+                    let mut flat = Vec::new();
+                    let mut row_buf = vec![0.0; n_feat];
+                    let mut count = 0usize;
+                    while fe.next_vector_into(&mut row_buf)? {
+                        flat.extend_from_slice(&row_buf);
+                        count += 1;
+                    }
+                    Ok::<(usize, Vec<f64>), KitsuneError>((count, flat))
+                })
+                .map_err(to_py_err)?;
+            Ok::<(usize, usize, Vec<f64>), PyErr>((rows, n_feat, flat))
+        })??;
 
         let arr1 = PyArray1::from_vec(py, flat);
         arr1.reshape([rows, n_feat])
@@ -1164,8 +1228,8 @@ impl PyFeatureExtractor {
     }
 
     /// Closes the underlying capture file handle immediately.
-    fn close(&mut self) {
-        self.inner.close();
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.with_fe_mut(py, FeatureExtractor::close)
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -1175,11 +1239,28 @@ impl PyFeatureExtractor {
     #[pyo3(signature = (_exc_type = None, _exc = None, _tb = None))]
     fn __exit__(
         &mut self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc: Option<&Bound<'_, PyAny>>,
         _tb: Option<&Bound<'_, PyAny>>,
-    ) {
-        self.inner.close();
+    ) -> PyResult<()> {
+        self.close(py)
+    }
+
+    fn __traverse__(
+        &self,
+        visit: pyo3::PyVisit<'_>,
+    ) -> std::result::Result<(), pyo3::PyTraverseError> {
+        if let PyFeatureExtractorInner::Attached(parent) = &self.inner {
+            visit.call(parent)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        if matches!(self.inner, PyFeatureExtractorInner::Attached(_)) {
+            self.inner = PyFeatureExtractorInner::Detached;
+        }
     }
 }
 
@@ -1562,6 +1643,17 @@ impl PyKitsune {
     fn clone_anom_detector(&self) -> PyKitNET {
         PyKitNET {
             inner: self.inner.anom_detector().clone(),
+        }
+    }
+
+    /// Legacy `Kitsune-py` alias returning a live `FeatureExtractor` view attached to this pipeline.
+    ///
+    /// Reads and advances the same underlying packet stream and `NetStat` state as this `Kitsune` instance.
+    #[getter]
+    #[pyo3(name = "FE")]
+    fn fe_compat(slf: Bound<'_, Self>) -> PyFeatureExtractor {
+        PyFeatureExtractor {
+            inner: PyFeatureExtractorInner::Attached(slf.unbind()),
         }
     }
 
