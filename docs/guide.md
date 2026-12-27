@@ -98,9 +98,9 @@ k = Kitsune(
     mode="paper",
     fm_grace_period=5_000,
     ad_grace_period=50_000,
-    cal_grace_period=10_000,       # frozen-weight benign calibration window
-    train_threshold=2.0,           # skip contaminated bursts during AD training
-    extend_grace_on_skip=True,     # keep training until 50k clean updates finish
+    cal_grace_period=10_000,  # frozen-weight benign calibration window
+    train_threshold=2.0,  # skip contaminated bursts during AD training
+    extend_grace_on_skip=True,  # keep training until 50k clean updates finish
 )
 
 pkt_idx = 0

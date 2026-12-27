@@ -178,7 +178,8 @@ k = Kitsune(
 
 rmses = k.process_all()  # 1D numpy.ndarray of float64 RMSE scores
 exec_scores = rmses[55_001:]  # skip fm_grace + ad_grace + 1 grace-period packets
-cutoff = k.threshold_for_alpha(0.001)  # online log-normal cutoff (or k.threshold_phi(1.0))
+# Online log-normal cutoff (or k.threshold_phi(1.0))
+cutoff = k.threshold_for_alpha(0.001)
 print(
     f"Processed {len(rmses):,} packets | max RMSE = {np.max(exec_scores):.4f} | "
     f"cutoff(α=1e-3) = {cutoff:.4f}"

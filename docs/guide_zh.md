@@ -98,9 +98,9 @@ k = Kitsune(
     mode="paper",
     fm_grace_period=5_000,
     ad_grace_period=50_000,
-    cal_grace_period=10_000,       # 冻结权重正常流量校准窗口
-    train_threshold=2.0,           # AD 训练期过滤高 RMSE 污染包
-    extend_grace_on_skip=True,     # 污染包不消耗 AD 宽限期
+    cal_grace_period=10_000,  # 冻结权重正常流量校准窗口
+    train_threshold=2.0,  # AD 训练期过滤高 RMSE 污染包
+    extend_grace_on_skip=True,  # 污染包不消耗 AD 宽限期
 )
 
 pkt_idx = 0

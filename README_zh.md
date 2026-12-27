@@ -178,7 +178,8 @@ k = Kitsune(
 
 rmses = k.process_all()  # 返回一维 numpy.ndarray (float64)
 exec_scores = rmses[55_001:]  # 跳过 fm_grace + ad_grace + 1 个宽限期训练包
-cutoff = k.threshold_for_alpha(0.001)  # 在线对数正态阈值（亦可使用 k.threshold_phi(1.0)）
+# 在线对数正态阈值（亦可使用 k.threshold_phi(1.0)）
+cutoff = k.threshold_for_alpha(0.001)
 print(
     f"共处理 {len(rmses):,} 个数据包 | 执行期最大 RMSE = {np.max(exec_scores):.4f} | "
     f"阈值(α=1e-3) = {cutoff:.4f}"

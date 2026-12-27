@@ -52,6 +52,7 @@ impl From<io::Error> for CliRunError {
 #[derive(Parser, Debug)]
 #[command(
     name = "kitsune",
+    bin_name = "kitsune",
     version,
     about = "High-performance online unsupervised network intrusion detection system (AfterImage + KitNET)",
     long_about = None
@@ -908,12 +909,44 @@ fn write_extracted_features_to<R: BufRead, W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::write_csv_float;
+    use super::{run_with_io, write_csv_float, CliOutcome};
+    use std::io;
 
     fn fmt(val: f64) -> String {
         let mut buf = Vec::new();
         write_csv_float(&mut buf, val).unwrap();
         String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn test_cli_help_uses_canonical_bin_name() {
+        let mut stdin = io::empty();
+        let mut stdout_unix = Vec::new();
+        let mut stderr_unix = Vec::new();
+        let mut never = || false;
+        let out_unix = run_with_io(
+            ["kitsune", "--help"],
+            &mut stdin,
+            &mut stdout_unix,
+            &mut stderr_unix,
+            &mut never,
+        );
+        assert_eq!(out_unix, CliOutcome::Exit(0));
+
+        let mut stdout_win = Vec::new();
+        let mut stderr_win = Vec::new();
+        let out_win = run_with_io(
+            [r"target\ci\kitsune.exe", "--help"],
+            &mut stdin,
+            &mut stdout_win,
+            &mut stderr_win,
+            &mut never,
+        );
+        assert_eq!(out_win, CliOutcome::Exit(0));
+        assert_eq!(stdout_win, stdout_unix);
+        assert!(String::from_utf8(stdout_win)
+            .unwrap()
+            .contains("Usage: kitsune <COMMAND>"));
     }
 
     #[test]
@@ -941,12 +974,12 @@ mod tests {
             1.0,
             -1.0,
             0.5,
-            1e-4_f64.next_down(),
+            f64::from_bits(1e-4_f64.to_bits() - 1),
             1e-4,
-            1e-4_f64.next_up(),
-            1e16_f64.next_down(),
+            f64::from_bits(1e-4_f64.to_bits() + 1),
+            f64::from_bits(1e16_f64.to_bits() - 1),
             1e16,
-            1e16_f64.next_up(),
+            f64::from_bits(1e16_f64.to_bits() + 1),
             f64::MIN_POSITIVE,
             f64::from_bits(1),
             -f64::from_bits(1),
