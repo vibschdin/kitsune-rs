@@ -4,25 +4,64 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "UTC"
+    commit-message:
+      prefix: "ci(deps)"
     cooldown:
       default-days: 7
     groups:
       github-actions:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "UTC"
+    commit-message:
+      prefix: "chore(deps)"
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    groups:
+      pyo3:
+        patterns:
+          - "pyo3*"
+          - "numpy"
+      rust-minor-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "pyo3*"
+          - "numpy"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "UTC"
+    versioning-strategy: "increase-if-necessary"
+    commit-message:
+      prefix: "chore(deps)"
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    groups:
+      python-tooling:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "numpy"
