@@ -22,23 +22,25 @@ AfterImage tracks damped incremental 1D and 2D statistics with exponential time 
 
 `kitsune-rs` provides two operating modes (`AfterImageMode::Compat` / `mode="compat"` and `AfterImageMode::Paper` / `mode="paper"`):
 
-| Aspect                              | `compat` (Default — `Kitsune-py` Parity)                   | `paper` (Strict NDSS'18 Table II)                                          |
-| :---------------------------------- | :--------------------------------------------------------- | :------------------------------------------------------------------------- |
-| **Feature dimensionality**          | `20 × L` (**100-dim** for 5 λ)                             | `23 × L` (**115-dim** for 5 λ)                                             |
-| **Channel groups**                  | `MI` (3), `HH` (7), `HH_jit` (3), `HpHp` (7)               | `MI` (3), `H` (3), `HH` (7), `HH_jit` (3), `HpHp` (7)                      |
-| **1D spread statistic**             | Variance (`σ²`)                                            | Standard deviation (`σ`)                                                   |
-| **2D channel keys (`HH` / `HpHp`)** | Per-host `srcIP` ↔ `dstIP` (`O(deg)` under port/IP scans)  | Directed `srcIP->dstIP` / `src:port->dst:port` ↔ reverse (**true `O(1)`**) |
-| **2D covariance update**            | Legacy `w3` double-update matching `AfterImage.py`         | Single-update paper covariance `SR_ij / (w_i + w_j)`                       |
-| **Non-TCP/UDP `HpHp`**              | MAC-to-MAC for ARP; `IP+"icmp"` for ICMP; IP for others    | Zeroed on non-TCP/UDP packets (ARP, ICMP/ICMPv6, etc.)                     |
-| **Pearson correlation (`pcc`)**     | Unguarded (matches `Kitsune-py` near-zero-variance spikes) | Clamped to `[-1, 1]` with near-zero-variance numerical guard               |
-| **Best use case**                   | Strict 1:1 reproduction of `ymirsky/Kitsune-py` results    | Production NIDS, scan/flood workloads, strict NDSS'18 paper experiments    |
+| Aspect                              | `compat` (Default — `Kitsune-py` Parity)                                                                      | `paper` (Strict NDSS'18 Table II)                                          |
+| :---------------------------------- | :------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------- |
+| **Feature dimensionality**          | `20 × L` (**100-dim** for 5 λ)                                                                                | `23 × L` (**115-dim** for 5 λ)                                             |
+| **Channel groups**                  | `MI` (3), `HH` (7), `HH_jit` (3), `HpHp` (7)                                                                  | `MI` (3), `H` (3), `HH` (7), `HH_jit` (3), `HpHp` (7)                      |
+| **1D spread statistic**             | Variance (`σ²`; header still `*_std` for `Kitsune-py` parity)                                                 | Standard deviation (`σ`)                                                   |
+| **2D channel keys (`HH` / `HpHp`)** | Per-host `srcIP` ↔ `dstIP` (`O(deg)` under port/IP scans)                                                     | Directed `srcIP->dstIP` / `src:port->dst:port` ↔ reverse (**true `O(1)`**) |
+| **2D covariance update**            | Legacy `w3` double-update matching `AfterImage.py`                                                            | Single-update paper covariance `SR_ij / (w_i + w_j)`                       |
+| **Non-TCP/UDP `HpHp`**              | MAC-to-MAC for ARP; `IP+"icmp"` for IPv4 ICMP (`IP+port` on ICMP errors quoting inner TCP/UDP); IP for others | Zeroed on non-TCP/UDP packets (ARP, ICMP/ICMPv6, etc.)                     |
+| **Pearson correlation (`pcc`)**     | Unguarded (matches `Kitsune-py` near-zero-variance spikes)                                                    | Clamped to `[-1, 1]` with near-zero-variance numerical guard               |
+| **Best use case**                   | Strict 1:1 reproduction of `ymirsky/Kitsune-py` results                                                       | Production NIDS, scan/flood workloads, strict NDSS'18 paper experiments    |
 
-### Feature Vector Layout (per λ window)
+### Feature Vector Layout
+
+Features are ordered by channel group first, with all `L` decay windows (`lambdas`) laid out contiguously within each group:
 
 - **`MI` (`3 × L`)**: Source MAC–IP bandwidth (`srcMAC + srcIP`) — `[weight, mean, var/std]` of frame size.
 - **`H` (`3 × L`, `paper` only)**: Source host outbound bandwidth (`srcIP`) — `[weight, mean, std]` of frame size.
 - **`HH` (`7 × L`)**: Host-to-Host bandwidth & cross-stream correlation — 1D `[weight, mean, var/std]` + 2D `[radius, magnitude, cov, pcc]`.
-- **`HH_jit` (`3 × L`)**: Host-to-Host inter-packet arrival jitter (`srcIP + dstIP`) — `[weight, mean, var/std]` of `Δt`.
+- **`HH_jit` (`3 × L`)**: Host-to-Host inter-packet arrival jitter (`srcIP + dstIP` in `compat`, `srcIP->dstIP` in `paper`) — `[weight, mean, var/std]` of `Δt`.
 - **`HpHp` (`7 × L`)**: Socket-to-Socket (`srcIP:srcPort` ↔ `dstIP:dstPort`) 1D + 2D traffic statistics.
 
 > **Input recommendation for `paper` mode:** Prefer raw `.pcap` / `.pcapng` over legacy 19-column `tshark` `.tsv` exports. Legacy 19-column `.tsv` exports omit `icmpv6.type`, which prevents distinguishing ICMPv6 error packets that quote inner TCP/UDP headers.
@@ -78,7 +80,7 @@ Rather than requiring a separate offline SciPy script like `Kitsune-py/example.p
    - `anomaly_p_value(rmse)` returns the upper-tail survival probability `P(S >= rmse) ∈ [0, 1]`; flag an anomaly when `p_value <= α` (e.g. `α = 0.001`).
    - `anomaly_log_prob(rmse)` returns `ln(P(S >= rmse))`.
    - `threshold_for_alpha(alpha)` returns the exact RMSE cutoff corresponding to significance level `α`.
-   - `calibrate_benign(rmse)` lets you feed additional verified benign execution scores into the calibrator at runtime. `LogNormalCalibrator.fit(scores)` (`LogNormalCalibrator::fit(&scores)` in Rust) can also be used standalone.
+   - `calibrate_benign(rmse)` lets you feed additional verified benign execution scores into the calibrator at runtime (available on both `Kitsune` and `KitNET` in Python, and on `Kitsune` in Rust; standalone Rust `KitNET` exposes `log_normal_calibrator_mut().update(rmse)`). `LogNormalCalibrator.fit(scores)` (`LogNormalCalibrator::fit(&scores)` in Rust) can also be used standalone.
 
 ### Contamination-Guarded Training (NDSS'18 Section VI)
 
@@ -177,7 +179,7 @@ fn run() -> kitsune_rs::Result<()> {
 - **CLI**:
   - Model: `--save-model model.json` / `--load-model model.json`
   - Warm state: `--save-state state.json` / `--load-state state.json`
-  - When using `--load-state`, `--mode` and `--lambdas` are inherited from the snapshot (passing conflicting values returns an error), `--host-limit` and `--session-limit` are disallowed, and you may override `--max-entries`, `--cleanup-interval`, `--cutoff-weight`, or `--evict-on-full`.
+  - When using `--load-state`, `--mode` and `--lambdas` are inherited from the snapshot (passing conflicting values returns an error), `--host-limit` and `--session-limit` are disallowed, and you may override `--max-entries`, `--cleanup-interval`, or `--cutoff-weight`, or enable `--evict-on-full` (Python's `Kitsune.from_state(..., evict_on_full=...)` can toggle it either way).
 
 ---
 
@@ -263,13 +265,13 @@ packet_index,timestamp,frame_len,src_ip,src_proto,dst_ip,dst_proto,rmse
 
 Alerts are emitted to `stdout` during the `executing` phase whenever **any** configured rule triggers (`rmse >= threshold`, `rmse >= φ * beta`, or `p_value <= alpha`), while progress and summary lines go to `stderr` (suppressible via `-q` / `--quiet`). The `p` / `p_value` field is included whenever `--alpha` is enabled and a finite `p_value` is available.
 
-- **`--alert-format text`** (default):
+- **`--alert-format text`** (default, 1-based `pkt`):
   ```text
-  [ALERT] pkt=#121621 ts=1540446495.123456 192.168.2.108:49152 -> 192.168.2.1:23 len=74 rmse=2.418392 p=1.234e-8
+  [ALERT] pkt=#121622 ts=1540446495.123456 192.168.2.108:49152 -> 192.168.2.1:23 len=74 rmse=2.418392 p=1.234e-8
   ```
-- **`--alert-format jsonl`** (one single-line JSON object per alert, SIEM-ready):
+- **`--alert-format jsonl`** (one single-line JSON object per alert, SIEM-ready, 1-based `packet_index`):
   ```json
-  {"event":"alert","packet_index":121621,"timestamp":1540446495.123456000,"src_ip":"192.168.2.108","src_proto":"49152","dst_ip":"192.168.2.1","dst_proto":"23","frame_len":74,"rmse":2.4183920000,"p_value":1.234000e-8}
+  {"event":"alert","packet_index":121622,"timestamp":1540446495.123456000,"src_ip":"192.168.2.108","src_proto":"49152","dst_ip":"192.168.2.1","dst_proto":"23","frame_len":74,"rmse":2.4183920000,"p_value":1.234000e-8}
   ```
 
 ### Supported Capture Formats, Link Layers & Protocols

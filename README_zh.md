@@ -56,7 +56,7 @@
 | **核心计算引擎**      | 纯 Python + NumPy + SciPy                                  | **100% 安全 Rust**（Arena 连续内存索引 + 零热路径堆内存分配）                                               |
 | **流量解析依赖**      | 依赖外部 `tshark` 进程落盘转换或 `scapy`                   | **纯 Rust 原生流式解析 `.pcap` / `.pcapng` / `.tsv` / `stdin`**（无需 `libpcap` 或 `tshark`）               |
 | **特征模式**          | 仅 `20×L` 维（默认 100 维，未裁剪 `pcc`，扫描时 `O(deg)`） | `compat`（`20×L`，默认 100 维严格对齐）、`paper`（严格 NDSS'18 `23×L`，默认 115 维、裁剪 `pcc`、真 `O(1)`） |
-| **处理吞吐量**        | ~647 – 2,762 包/秒（读取预解析 TSV）                       | **28.3k – 273k 包/秒**（`paper` 全量跑完 76.4 万 Mirai 包仅需 **2.8–3.2 秒**）                              |
+| **处理吞吐量**        | ~647 – 2,762 包/秒（读取预解析 TSV）                       | **28.3k – 272.8k 包/秒**（`paper` 全量跑完 76.4 万 Mirai 包仅需 **2.8–3.2 秒**）                            |
 | **阈值与校准**        | 依赖外部离线脚本（`example.py`）                           | 内置收敛预热 `φ·β`、在线 `LogNormalCalibrator`（`p-value`/`alpha`）及 `--cal-grace` 冻结权重校准            |
 | **安全加固 (Sec VI)** | 内存无上限（`cleanOutOldRecords` 存在缺陷）                | 硬上限 `--max-entries` + 大表 `O(1)` 时钟驱逐（`--evict-on-full`）+ 抗污染过滤（`--train-threshold`）       |
 | **状态持久化**        | 不支持保存训练好的模型                                     | 原生支持模型保存（`--save-model`）与全量热重启快照（`--save-state` = `KitNET` + `NetStat`）                 |
@@ -95,7 +95,7 @@
 
 </details>
 
-- ¹ `Kitsune-py` 耗时未计入 `tshark` 将 `.pcap` 转为 `.tsv` 的预处理开销（单此一步即需 **7.71 秒**、峰值内存 **288.0 MB**、落盘 97.9 MB；若回退至 `scapy` 则需数小时）。`kitsune-rs` 全程直接流式读取原始 `.pcap`（`paper` 模式端到端总耗时比单跑 `tshark` 还快 **2.75×**）；Python 接口耗时为 `process_all()` 多次运行中位数，峰值内存为单次运行 `VmHWM`（仅导入 Python 3.12 + NumPy 1.26.4 基础占用即 `42.2 MB`，这正是 Python 接口与原生 CLI 约 45 MB 内存差的来源）。
+- ¹ `Kitsune-py` 耗时未计入 `tshark` 将 `.pcap` 转为 `.tsv` 的预处理开销（单此一步即需 **7.71 秒**、峰值内存 **288.0 MB**、落盘 97.9 MB；若回退至 `scapy` 则需数小时）。`kitsune-rs` 全程直接流式读取原始 `.pcap`（`paper` 模式端到端总耗时比单跑 `tshark` 最高快 **2.75×**，`2.80 s` vs `7.71 s`）；Python 接口耗时为 `process_all()` 多次运行中位数，峰值内存为单次运行 `VmHWM`（仅导入 Python 3.12 + NumPy 1.26.4 基础占用即 `42.2 MB`，这正是 Python 接口与原生 CLI 约 45 MB 内存差的来源）。
 - ² 数值对齐（`compat`）：全量 764k 包 16 个自编码器聚类完全一致，`mean_rmse` `15.43033` vs `15.43025`，中位相对误差 `7.27e-6`，Pearson `r = 0.99999999999999`。前 10,000 包共 1,000,000 个特征值中 **96.25%** 比特级完全一致（`0.0`），**99.9975%** 绝对误差 `≤ 1e-9`（非 `pcc` 特征最大误差 `2.91e-11`；仅 25 个近零方差 `pcc` 受浮点相消影响，在 `--mode paper` 下已裁剪保护），隔离 `KitNET` RMSE 平均绝对误差仅 `4.58e-17`（最大 `2.27e-13`）。
 - ³ 协议解析零差异：`kitsune-rs` 直接读取原始 `mirai.pcap` 与读取 `tshark` 生成的 `mirai.pcap.tsv`，全部 764,137 个数据包逐包 RMSE 差值全为 `0.0`（`nonzero = 0`）。
 - ⁴ 抗 DoS 限容配置为 `--max-entries 100000 --cleanup-interval 50000 --evict-on-full`。Rust 内置微基准（`cargo bench`）：`NetStat` **1.33M – 1.51M ops/s**（`662–754 ns/op`），`KitNET` AD 训练 **42.5k ops/s**，`KitNET` 推理评分 **118.5k ops/s**。
@@ -145,7 +145,7 @@ cargo install kitsune-rs
 
 ### 示例数据与 NDSS'18 完整数据集
 
-下文示例均使用原版 `ymirsky/Kitsune-py` 附带的官方 **Mirai 僵尸网络**流量包（共 `764,137` 个数据包，解压后 `62.9 MB`，攻击自第 `#121,621` 包开始）：
+下文示例均使用原版 `ymirsky/Kitsune-py` 附带的官方 **Mirai 僵尸网络**流量包（共 `764,137` 个数据包，解压后 `62.9 MB`，攻击自 0-based 索引 `#121,621` 开始）：
 
 ```bash
 curl -LO https://github.com/ymirsky/Kitsune-py/raw/master/mirai.zip && unzip mirai.zip
@@ -153,7 +153,7 @@ curl -LO https://github.com/ymirsky/Kitsune-py/raw/master/mirai.zip && unzip mir
 
 NDSS'18 论文中的全部 9 组带标签 Kitsune 攻击数据集（含原始 `.pcap` 抓包、提取特征与逐包标签）可通过 [UCI 机器学习数据集仓库](https://archive.ics.uci.edu/dataset/516/kitsune+network+attack+dataset) 或 [Kaggle](https://www.kaggle.com/datasets/ymirsky/network-attack-dataset-kitsune) 下载。
 
-> **宽限期与核心参数说明**：Kitsune 属于无监督检测算法，初期宽限期（`fm_grace_period` 用于学习特征聚类，`ad_grace_period` 用于训练自编码器集成）**必须输入正常无攻击流量**。宽限期内 `process()` / `proc_next_packet()` 固定返回 `0.0`；为与原版 `Kitsune-py` 的 `n_trained <= FM + AD` 边界保持一致，执行期异常评分从索引 `fm_grace + ad_grace + 1` 开始（下例中即 `55,001`）。`max_autoencoder_size`（`m`，默认 `10`）越小，训练与推理速度呈指数级提升，仅伴随轻微的检测精度权衡。
+> **宽限期与核心参数说明**：Kitsune 属于无监督检测算法，初期宽限期（`fm_grace_period` 用于学习特征聚类，`ad_grace_period` 用于训练自编码器集成）**必须输入正常无攻击流量**。宽限期内 `process()` / `proc_next_packet()` 固定返回 `0.0`；为与原版 `Kitsune-py` 的 `n_trained <= FM + AD` 边界保持一致，执行期异常评分从 0-based 索引 `fm_grace + ad_grace + 1` 开始（下例中即 `55,001`，对应 CLI 输出中的 1-based `packet_index = 55002`）。将 `max_autoencoder_size`（`m`，默认 `10`）控制在较小值可显著降低单个子自编码器的二次方 `O(m²)` 计算开销，仅伴随轻微的检测精度权衡（但过小会反向增大输出投票层的维度）。
 
 ### 1. Python 使用示例
 
@@ -180,9 +180,10 @@ rmses = k.process_all()  # 返回一维 numpy.ndarray (float64)
 exec_scores = rmses[55_001:]  # 跳过 fm_grace + ad_grace + 1 个宽限期训练包
 # 在线对数正态阈值（亦可使用 k.threshold_phi(1.0)）
 cutoff = k.threshold_for_alpha(0.001)
+cutoff_str = f"{cutoff:.4f}" if cutoff is not None else "n/a"
 print(
     f"共处理 {len(rmses):,} 个数据包 | 执行期最大 RMSE = {np.max(exec_scores):.4f} | "
-    f"阈值(α=1e-3) = {cutoff:.4f}"
+    f"阈值(α=1e-3) = {cutoff_str}"
 )
 
 # 保存“仅模型权重”或“完整热重启状态快照（KitNET + NetStat）”

@@ -56,7 +56,7 @@ The reference Python implementation (`ymirsky/Kitsune-py`) relies on external `t
 | **Core Engine**        | Pure Python + NumPy + SciPy                                   | 100% Safe Rust (arena-indexed, zero-alloc hot path)                                                                     |
 | **Packet Parsing**     | Shells out to `tshark` (writes `.tsv` to disk) or `scapy`     | Built-in streaming `.pcap`, `.pcapng`, `.tsv`, & `stdin` (`-`) parser (no `libpcap` or `tshark` needed)                 |
 | **Feature Modes**      | `20×L` only (default 100-dim, unguarded `pcc` & `O(deg)` cov) | `compat` (`20×L`, default 100-dim parity), `paper` (strict NDSS'18 `23×L`, default 115-dim, clamped `pcc`, true `O(1)`) |
-| **Throughput**         | ~647 – 2,762 pkt/s (on pre-parsed TSV)                        | **28.3k – 273k pkt/s** directly from raw `.pcap` (`paper` processes all 764k Mirai packets in **2.8–3.2 s**)            |
+| **Throughput**         | ~647 – 2,762 pkt/s (on pre-parsed TSV)                        | **28.3k – 272.8k pkt/s** directly from raw `.pcap` (`paper` processes all 764k Mirai packets in **2.8–3.2 s**)          |
 | **Thresholding**       | External offline SciPy script (`example.py`)                  | Built-in converged `φ·β`, online `LogNormalCalibrator` (`p-value`/`alpha`), & `--cal-grace` calibration                 |
 | **Hardening (Sec VI)** | Unbounded memory (`cleanOutOldRecords` broken)                | Hard `--max-entries` cap + `O(1)` clock eviction (`--evict-on-full`) & contamination guard (`--train-threshold`)        |
 | **State Persistence**  | Not supported                                                 | JSON model (`--save-model`) & full warm-restart state (`--save-state` = `KitNET` + `NetStat`)                           |
@@ -95,7 +95,7 @@ Measured on **12th Gen Intel Core i5-1240P** (Linux, Rust `1.100.1 --release`), 
 
 </details>
 
-- ¹ `Kitsune-py` timings exclude `tshark` PCAP-to-TSV conversion (**7.71 s**, **288.0 MB** peak RSS, 97.9 MB `.tsv` output; falling back to `scapy` takes hours). `kitsune-rs` reads raw `.pcap` directly (`paper` finishes the entire NIDS pipeline **2.75× faster than `tshark` alone**); `kitsune-rs` Py API timings report `process_all()` median wall time (2–3 runs) and single-run `VmHWM` peak RSS (Python 3.12 + NumPy 1.26.4 baseline import alone is `42.2 MB`, explaining the ~45 MB delta vs. native CLI).
+- ¹ `Kitsune-py` timings exclude `tshark` PCAP-to-TSV conversion (**7.71 s**, **288.0 MB** peak RSS, 97.9 MB `.tsv` output; falling back to `scapy` takes hours). `kitsune-rs` reads raw `.pcap` directly (`paper` finishes the entire NIDS pipeline **up to 2.75× faster than `tshark` alone**, `2.80 s` vs. `7.71 s`); `kitsune-rs` Py API timings report `process_all()` median wall time (2–3 runs) and single-run `VmHWM` peak RSS (Python 3.12 + NumPy 1.26.4 baseline import alone is `42.2 MB`, explaining the ~45 MB delta vs. native CLI).
 - ² Numerical parity (`compat`): exact 16/16 cluster membership on the full 764k run, `mean_rmse` `15.43033` vs `15.43025`, median rel diff `7.27e-6`, Pearson `r = 0.99999999999999`. Across all 1,000,000 feature values in the 10k run, **96.25%** are bit-exact (`0.0`) and **99.9975%** match within `1e-9` (max non-PCC diff `2.91e-11`; only 25 degenerate near-zero-variance `pcc` entries diverge — guarded in `--mode paper`); isolated `KitNET` RMSE mean abs diff is `4.58e-17` (max `2.27e-13`).
 - ³ Zero packet decode mismatches across all 764,137 frames: running `kitsune-rs` on raw `mirai.pcap` vs. `tshark`-generated `mirai.pcap.tsv` produces `0.0` RMSE difference on every packet (`nonzero = 0`).
 - ⁴ Anti-DoS cap uses `--max-entries 100000 --cleanup-interval 50000 --evict-on-full`. Microbenchmarks (`cargo bench`): `NetStat` **1.33M – 1.51M ops/s** (`662–754 ns/op`), `KitNET` AD train **42.5k ops/s**, `KitNET` execute/score **118.5k ops/s**.
@@ -145,7 +145,7 @@ cargo install kitsune-rs
 
 ### Sample & NDSS'18 Datasets
 
-All examples below use the official **Mirai Botnet** capture bundled with `ymirsky/Kitsune-py` (`764,137` packets, `62.9 MB` uncompressed; attack onset at packet `#121,621`):
+All examples below use the official **Mirai Botnet** capture bundled with `ymirsky/Kitsune-py` (`764,137` packets, `62.9 MB` uncompressed; attack onset at 0-based packet index `#121,621`):
 
 ```bash
 curl -LO https://github.com/ymirsky/Kitsune-py/raw/master/mirai.zip && unzip mirai.zip
@@ -153,7 +153,7 @@ curl -LO https://github.com/ymirsky/Kitsune-py/raw/master/mirai.zip && unzip mir
 
 The complete suite of 9 labeled NDSS'18 Kitsune attack datasets (original `.pcap` captures, extracted features, and per-packet labels) is available on the [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/516/kitsune+network+attack+dataset) and [Kaggle](https://www.kaggle.com/datasets/ymirsky/network-attack-dataset-kitsune).
 
-> **Grace periods & key parameters:** Kitsune is unsupervised and must be trained on **normal (benign) traffic** during the initial grace periods (`fm_grace_period` learns the feature clusters; `ad_grace_period` trains the autoencoder ensemble). During these periods `process()` / `proc_next_packet()` returns `0.0`; matching `Kitsune-py`'s `n_trained <= FM + AD` boundary, execution scores begin at packet index `fm_grace + ad_grace + 1` (`55,001` in the examples below). Smaller `max_autoencoder_size` (`m`, default `10`) trains and executes exponentially faster with a modest trade-off in detection accuracy.
+> **Grace periods & key parameters:** Kitsune is unsupervised and must be trained on **normal (benign) traffic** during the initial grace periods (`fm_grace_period` learns the feature clusters; `ad_grace_period` trains the autoencoder ensemble). During these periods `process()` / `proc_next_packet()` returns `0.0`; matching `Kitsune-py`'s `n_trained <= FM + AD` boundary, execution scores begin at 0-based packet index `fm_grace + ad_grace + 1` (`55,001` in the examples below; 1-based `packet_index = 55002` in CLI CSV/alerts). Keeping `max_autoencoder_size` (`m`, default `10`) modest sharply cuts each member autoencoder's quadratic `O(m²)` cost with a modest trade-off in detection accuracy (setting `m` too small, however, enlarges the output voting autoencoder).
 
 ### 1. Python Usage
 
@@ -180,9 +180,10 @@ rmses = k.process_all()  # 1D numpy.ndarray of float64 RMSE scores
 exec_scores = rmses[55_001:]  # skip fm_grace + ad_grace + 1 grace-period packets
 # Online log-normal cutoff (or k.threshold_phi(1.0))
 cutoff = k.threshold_for_alpha(0.001)
+cutoff_str = f"{cutoff:.4f}" if cutoff is not None else "n/a"
 print(
     f"Processed {len(rmses):,} packets | max RMSE = {np.max(exec_scores):.4f} | "
-    f"cutoff(α=1e-3) = {cutoff:.4f}"
+    f"cutoff(α=1e-3) = {cutoff_str}"
 )
 
 # Persist trained weights only vs. full warm-restart state (KitNET + NetStat)

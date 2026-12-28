@@ -22,23 +22,25 @@ AfterImage 在 `L` 个可配置的指数衰减窗口（`lambdas`，默认 `[5.0,
 
 `kitsune-rs` 提供两种工作模式（`AfterImageMode::Compat` / `mode="compat"` 与 `AfterImageMode::Paper` / `mode="paper"`）：
 
-| 对比维度                       | `compat`（默认，严格对齐 `Kitsune-py`）                        | `paper`（严格还原 NDSS'18 Table II）                                     |
-| :----------------------------- | :------------------------------------------------------------- | :----------------------------------------------------------------------- |
-| **特征维度**                   | `20 × L`（默认 5 个 λ 下 **100 维**）                          | `23 × L`（默认 5 个 λ 下 **115 维**）                                    |
-| **通道特征分组**               | `MI` (3), `HH` (7), `HH_jit` (3), `HpHp` (7)                   | `MI` (3), `H` (3), `HH` (7), `HH_jit` (3), `HpHp` (7)                    |
-| **1D 离散度统计量**            | 方差（`σ²`）                                                   | 标准差（`σ`）                                                            |
-| **2D 通道键（`HH` / `HpHp`）** | 按主机 `srcIP` ↔ `dstIP` 关联（端口/IP 扫描时退化为 `O(deg)`） | 定向通道 `srcIP->dstIP` / `src:port->dst:port` ↔ 反向（**严格 `O(1)`**） |
-| **2D 协方差更新**              | 复刻 `AfterImage.py` 历史 `w3` 双次更新逻辑                    | 论文单次更新公式 `SR_ij / (w_i + w_j)`                                   |
-| **非 TCP/UDP 的 `HpHp`**       | ARP 用 MAC 对、ICMP 用 `IP+"icmp"`，其余回退 IP 键             | 非 TCP/UDP 流量（ARP、ICMP/ICMPv6 等）置零                               |
-| **皮尔逊相关系数（`pcc`）**    | 不裁剪（保留与原版一致的近零方差毛刺）                         | 裁剪至 `[-1, 1]` 并增加近零方差数值保护                                  |
-| **适用场景**                   | 需要与原版 `ymirsky/Kitsune-py` 逐包 1:1 复现                  | 生产实时检测、扫描/洪泛流量、严格 NDSS'18 论文实验                       |
+| 对比维度                       | `compat`（默认，严格对齐 `Kitsune-py`）                                                            | `paper`（严格还原 NDSS'18 Table II）                                     |
+| :----------------------------- | :------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------- |
+| **特征维度**                   | `20 × L`（默认 5 个 λ 下 **100 维**）                                                              | `23 × L`（默认 5 个 λ 下 **115 维**）                                    |
+| **通道特征分组**               | `MI` (3), `HH` (7), `HH_jit` (3), `HpHp` (7)                                                       | `MI` (3), `H` (3), `HH` (7), `HH_jit` (3), `HpHp` (7)                    |
+| **1D 离散度统计量**            | 方差（`σ²`，为对齐原版表头列名仍为 `*_std`）                                                       | 标准差（`σ`）                                                            |
+| **2D 通道键（`HH` / `HpHp`）** | 按主机 `srcIP` ↔ `dstIP` 关联（端口/IP 扫描时退化为 `O(deg)`）                                     | 定向通道 `srcIP->dstIP` / `src:port->dst:port` ↔ 反向（**严格 `O(1)`**） |
+| **2D 协方差更新**              | 复刻 `AfterImage.py` 历史 `w3` 双次更新逻辑                                                        | 论文单次更新公式 `SR_ij / (w_i + w_j)`                                   |
+| **非 TCP/UDP 的 `HpHp`**       | ARP 用 MAC 对、IPv4 ICMP 用 `IP+"icmp"`（内嵌 TCP/UDP 的 ICMP 差错包用 `IP+port`），其余回退 IP 键 | 非 TCP/UDP 流量（ARP、ICMP/ICMPv6 等）置零                               |
+| **皮尔逊相关系数（`pcc`）**    | 不裁剪（保留与原版一致的近零方差毛刺）                                                             | 裁剪至 `[-1, 1]` 并增加近零方差数值保护                                  |
+| **适用场景**                   | 需要与原版 `ymirsky/Kitsune-py` 逐包 1:1 复现                                                      | 生产实时检测、扫描/洪泛流量、严格 NDSS'18 论文实验                       |
 
-### 单个 λ 窗口内的特征布局
+### 特征向量布局
+
+特征向量按通道分组依次排列，每个分组内部按 `lambdas` 顺序连续展开全部 `L` 个时间窗口：
 
 - **`MI`（`3 × L`）**：源 MAC–IP 带宽统计（`srcMAC + srcIP`）—— 包长 `[weight, mean, var/std]`。
 - **`H`（`3 × L`，仅 `paper` 模式）**：源主机外发带宽统计（`srcIP`）—— 包长 `[weight, mean, std]`。
 - **`HH`（`7 × L`）**：主机到主机双向带宽与相关性 —— 1D `[weight, mean, var/std]` + 2D `[radius, magnitude, cov, pcc]`。
-- **`HH_jit`（`3 × L`）**：主机对包到达间隔抖动（`srcIP + dstIP`）—— `Δt` 的 `[weight, mean, var/std]`。
+- **`HH_jit`（`3 × L`）**：主机对包到达间隔抖动（`compat` 为 `srcIP + dstIP`，`paper` 为 `srcIP->dstIP`）—— `Δt` 的 `[weight, mean, var/std]`。
 - **`HpHp`（`7 × L`）**：Socket 级（`srcIP:srcPort` ↔ `dstIP:dstPort`）1D + 2D 流量统计。
 
 > **`paper` 模式输入建议**：优先直接输入原始 `.pcap` / `.pcapng`，避免使用旧版 19 列 `tshark` `.tsv`（该格式缺少 `icmpv6.type` 字段，无法区分内嵌 TCP/UDP 报头的 ICMPv6 差错报文）。
@@ -78,7 +80,7 @@ AfterImage 在 `L` 个可配置的指数衰减窗口（`lambdas`，默认 `[5.0,
    - `anomaly_p_value(rmse)` 返回上尾生存概率 `P(S >= rmse) ∈ [0, 1]`，当 `p_value <= α`（如 `α = 0.001`）时触发告警。
    - `anomaly_log_prob(rmse)` 返回对数生存概率 `ln(P(S >= rmse))`。
    - `threshold_for_alpha(alpha)` 返回显著性水平 `α` 对应的精确 RMSE 截断阈值。
-   - `calibrate_benign(rmse)` 支持运行期继续补充已确认的正常样本；`LogNormalCalibrator.fit(scores)`（Rust 中为 `LogNormalCalibrator::fit(&scores)`）也可独立使用。
+   - `calibrate_benign(rmse)` 支持运行期继续补充已确认的正常样本（Python 的 `Kitsune` 与 `KitNET` 均提供该方法；Rust 中定义在 `Kitsune` 上，独立 `KitNET` 可调用 `log_normal_calibrator_mut().update(rmse)`）；`LogNormalCalibrator.fit(scores)`（Rust 中为 `LogNormalCalibrator::fit(&scores)`）也可独立使用。
 
 ### 抗污染训练过滤（NDSS'18 Section VI）
 
@@ -177,7 +179,7 @@ fn run() -> kitsune_rs::Result<()> {
 - **CLI**：
   - 纯模型：`--save-model model.json` / `--load-model model.json`
   - 完整快照：`--save-state state.json` / `--load-state state.json`
-  - 使用 `--load-state` 时，`--mode` 与 `--lambdas` 会从快照继承（若显式传入冲突值将报错），不可与 `--host-limit`/`--session-limit` 混用，但允许覆盖 `--max-entries`、`--cleanup-interval`、`--cutoff-weight` 与 `--evict-on-full`。
+  - 使用 `--load-state` 时，`--mode` 与 `--lambdas` 会从快照继承（若显式传入冲突值将报错），不可与 `--host-limit`/`--session-limit` 混用，但允许覆盖 `--max-entries`、`--cleanup-interval` 与 `--cutoff-weight`，或开启 `--evict-on-full`（Python 端 `Kitsune.from_state(..., evict_on_full=...)` 支持双向开关）。
 
 ---
 
@@ -263,13 +265,13 @@ packet_index,timestamp,frame_len,src_ip,src_proto,dst_ip,dst_proto,rmse
 
 进入 `executing` 阶段后，只要满足**任意一个**已启用条件（`rmse >= threshold`、`rmse >= φ * beta` 或 `p_value <= alpha`），告警即实时输出至 `stdout`；进度与统计摘要输出至 `stderr`（可通过 `-q` / `--quiet` 关闭）。当启用 `--alpha` 且可计算出有限的 `p_value` 时，告警中会附带 `p` / `p_value` 字段。
 
-- **`--alert-format text`**（默认，人类可读）：
+- **`--alert-format text`**（默认，人类可读，`pkt` 从 1 开始计数）：
   ```text
-  [ALERT] pkt=#121621 ts=1540446495.123456 192.168.2.108:49152 -> 192.168.2.1:23 len=74 rmse=2.418392 p=1.234e-8
+  [ALERT] pkt=#121622 ts=1540446495.123456 192.168.2.108:49152 -> 192.168.2.1:23 len=74 rmse=2.418392 p=1.234e-8
   ```
-- **`--alert-format jsonl`**（每条告警为单行 JSON，适合直接接入 SIEM）：
+- **`--alert-format jsonl`**（每条告警为单行 JSON，适合直接接入 SIEM，`packet_index` 从 1 开始计数）：
   ```json
-  {"event":"alert","packet_index":121621,"timestamp":1540446495.123456000,"src_ip":"192.168.2.108","src_proto":"49152","dst_ip":"192.168.2.1","dst_proto":"23","frame_len":74,"rmse":2.4183920000,"p_value":1.234000e-8}
+  {"event":"alert","packet_index":121622,"timestamp":1540446495.123456000,"src_ip":"192.168.2.108","src_proto":"49152","dst_ip":"192.168.2.1","dst_proto":"23","frame_len":74,"rmse":2.4183920000,"p_value":1.234000e-8}
   ```
 
 ### 支持的抓包格式、链路层与协议
