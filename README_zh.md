@@ -71,7 +71,7 @@
 
 ![kitsune-rs 与 Kitsune-py 性能及内存对比](https://raw.githubusercontent.com/vibschdin/kitsune-rs/main/assets/benchmark_comparison_zh.png)
 
-### 全量 Mirai 汇总与 NDSS'18 检测质量（执行期 709,136 包，攻击起始 `#121,621`）
+### 全量 Mirai 汇总与 NDSS'18 检测质量（执行期 709,136 包，攻击起始 `#121,621`）⁵
 
 | 引擎 / 模式                     |   耗时（Py / CLI）    | 峰值内存（Py / CLI） |   ROC-AUC   |     EER     |   TPR@FPR=0 / 0.001   |
 | :------------------------------ | :-------------------: | :------------------: | :---------: | :---------: | :-------------------: |
@@ -99,6 +99,7 @@
 - ² 数值对齐（`compat`）：全量 764k 包 16 个自编码器聚类完全一致，`mean_rmse` `15.43033` vs `15.43025`，中位相对误差 `7.27e-6`，Pearson `r = 0.99999999999999`。前 10,000 包共 1,000,000 个特征值中 **96.25%** 比特级完全一致（`0.0`），**99.9975%** 绝对误差 `≤ 1e-9`（非 `pcc` 特征最大误差 `2.91e-11`；仅 25 个近零方差 `pcc` 受浮点相消影响，在 `--mode paper` 下已裁剪保护），隔离 `KitNET` RMSE 平均绝对误差仅 `4.58e-17`（最大 `2.27e-13`）。
 - ³ 协议解析零差异：`kitsune-rs` 直接读取原始 `mirai.pcap` 与读取 `tshark` 生成的 `mirai.pcap.tsv`，全部 764,137 个数据包逐包 RMSE 差值全为 `0.0`（`nonzero = 0`）。
 - ⁴ 抗 DoS 限容配置为 `--max-entries 100000 --cleanup-interval 50000 --evict-on-full`。Rust 内置微基准（`cargo bench`）：`NetStat` **1.33M – 1.51M ops/s**（`662–754 ns/op`），`KitNET` AD 训练 **42.5k ops/s**，`KitNET` 推理评分 **118.5k ops/s**。
+- ⁵ **为什么表内 Mirai 指标与 NDSS'18 论文 Fig. 9（`AUC = 0.99919`、`EER = 0.00317`、`TPR@FPR=0.001 = 0.997`）不同**：上表采用 UCI 官方 `Mirai_labels.csv` 的时间切分标签（`#121,621` 之前全为 `0`，之后全为 `1`），攻击期中 `76,225` 个非攻击源包（占 `11.86%`，含未受感染设备的 `63,257` 个正常背景包与 `12,968` 个扫描应答包）会被一并标为攻击，导致即使直接跑 UCI 官方预提取的 115 维 `Mirai_dataset.csv`（`AUC = 0.94816`），`TPR@FPR=0.001` 也会被锁在 `~0.882`；若按真实受感染攻击主机（`src == 192.168.2.110` 且 `≥ #121,621`）标注，`kitsune-rs --mode paper` 在对应论文 Table III 52 分钟训练窗口的配置（如 `10k+75k`）下可达 **`ROC-AUC = 0.99995`**、**`EER = 0.00030`**、**`TPR@FPR=0.001 = 0.99972`**。详见[为什么 Mirai 实测指标与 NDSS 2018 论文不同](https://github.com/vibschdin/kitsune-rs/blob/main/docs/guide_zh.md#8-%E4%B8%BA%E4%BB%80%E4%B9%88-mirai-%E5%AE%9E%E6%B5%8B%E6%8C%87%E6%A0%87%E4%B8%8E-ndss-2018-%E8%AE%BA%E6%96%87%E4%B8%8D%E5%90%8C)。
 
 ---
 

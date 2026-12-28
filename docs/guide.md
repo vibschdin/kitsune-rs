@@ -13,6 +13,7 @@ This guide covers the advanced features, mathematical modes, operational hardeni
 5. [Migrating from `ymirsky/Kitsune-py`](#5-migrating-from-ymirskykitsune-py)
 6. [CLI Reference, Output Schemas & Supported Formats](#6-cli-reference-output-schemas--supported-formats)
 7. [Rust Cargo Features, Thread Safety & Examples](#7-rust-cargo-features-thread-safety--examples)
+8. [Mirai Benchmark vs. NDSS 2018 Paper](#8-mirai-benchmark-vs-ndss-2018-paper)
 
 ---
 
@@ -326,3 +327,37 @@ uv run --no-sync examples/evaluate_metrics.py \
 ```
 
 For an interactive walkthrough with plots, open [`examples/quickstart.ipynb`](../examples/quickstart.ipynb).
+
+---
+
+## 8. Mirai Benchmark vs. NDSS 2018 Paper
+
+Running `kitsune-rs` (or the original `ymirsky/Kitsune-py`) on `mirai.pcap` with the standard `fm=5,000, ad=50,000` demo settings and the public UCI `Mirai_labels.csv` (`attack_start = 121,621`) yields `ROC-AUC ≈ 0.942–0.949`, `EER ≈ 0.095–0.106`, and `TPR@FPR=0.001 ≈ 0.882`, whereas NDSS'18 **Fig. 9** (`Kitsune m=10`) reports `ROC-AUC = 0.99919`, `EER = 0.00317`, `TPR@FPR=0 = 0.32237`, and `TPR@FPR=0.001 = 0.997` (`FNR = 0.00329`).
+
+Empirical comparison across raw `mirai.pcap` (where `compat` matches `Kitsune-py` to 5 decimal places) and UCI's own pre-extracted 115-dim `Mirai_dataset.csv` (`max_ae = 10` for all runs) shows why:
+
+| Input / Mode                  | `FM + AD`       | Ground-Truth Label Definition                            |   ROC-AUC   |     EER     |  TPR@FPR=0  | TPR@FPR=0.001 |
+| :---------------------------- | :-------------- | :------------------------------------------------------- | :---------: | :---------: | :---------: | :-----------: |
+| **NDSS'18 Paper Fig. 9**      | 52.0 min (~85k) | Paper internal per-packet labels                         | **0.99919** | **0.00317** |   0.32237   |   **0.997**   |
+| UCI `Mirai_dataset.csv` (115) | `5k + 50k`      | Public `Mirai_labels.csv` (`≥ #121,621`)                 |   0.94816   |   0.09668   |   0.87670   |    0.88178    |
+| UCI `Mirai_dataset.csv` (115) | `10k + 75k`     | Public `Mirai_labels.csv` (`≥ #121,621`)                 |   0.94872   |   0.09427   |   0.88124   |    0.88173    |
+| `kitsune-rs` `paper` (pcap)   | `5k + 50k`      | Public `Mirai_labels.csv` (`≥ #121,621`)                 |   0.94905   |   0.09526   |   0.80642   |    0.88172    |
+| `kitsune-rs` `paper` (pcap)   | `10k + 75k`     | Public `Mirai_labels.csv` (`≥ #121,621`)                 |   0.95145   |   0.08995   |   0.88113   |    0.88146    |
+| `kitsune-rs` `compat` (pcap)  | `5k + 50k`      | Public `Mirai_labels.csv` (`≥ #121,621`)                 |   0.94204   |   0.10597   |   0.87272   |    0.88152    |
+| **UCI `Mirai_dataset.csv`**   | `10k + 75k`     | Infected host (`src == 192.168.2.110`, `≥ #121,621`)     | **0.99996** | **0.00029** | **0.99966** |  **0.99975**  |
+| **`kitsune-rs` `paper`**      | `5k + 50k`      | Infected host (`src == 192.168.2.110`, `≥ #121,621`)     | **0.99995** | **0.00043** |   0.91496   |  **0.99968**  |
+| **`kitsune-rs` `paper`**      | `10k + 75k`     | Infected host (`src == 192.168.2.110`, `≥ #121,621`)     | **0.99995** | **0.00030** | **0.99951** |  **0.99972**  |
+| **`kitsune-rs` `paper`**      | `10k + 75k`     | Bidirectional (`src/dst == 192.168.2.110`, `≥ #121,621`) | **0.99908** |   0.01603   |   0.97736   |    0.97760    |
+| `kitsune-rs` `compat` (pcap)  | `5k + 50k`      | Infected host (`src == 192.168.2.110`, `≥ #121,621`)     |   0.99867   |   0.00132   | **0.00000** |  **0.00000**  |
+
+Three concrete factors account for the gap:
+
+1. **Coarse step-function labeling in public `Mirai_labels.csv` (primary cause)**:
+   - The public `Mirai_labels.csv` has a single `0 → 1` transition at packet `#121,621` (`0..=121,620` = `0`; `121,621..=764,136` = `1`).
+   - Packet-level inspection of `mirai.pcap` shows that from `#121,621` onward (at `74.31 min`, spanning `44.64 min` and `642,516` packets), only the infected camera **`192.168.2.110`** sends Mirai ARP/Telnet scan traffic (`566,291` packets, **`88.14%`**). The remaining **`76,225` non-attacker-source packets (`11.86%`, `28.46 pkt/s` combined)** consist of **`63,257` (`9.85%`, `23.62 pkt/s`)** ongoing benign background packets from unaffected LAN devices (DNS, cloud keepalives, router traffic — consistent with the pre-attack LAN rate of `27.28 pkt/s`, which also included `192.168.2.110` before infection) plus **`12,968` (`2.02%`)** scan responses (`dst == 192.168.2.110`).
+   - Because Kitsune properly scores those benign background packets near zero, labeling every packet from `#121,621` onward as `1` counts all `76,225` non-attacker-source packets (`11.86%`) as attack and turns the benign background into false negatives — capping `TPR@FPR=0.001` at `~0.882` (`FNR ≈ 0.118`) even when scoring UCI's own pre-extracted `Mirai_dataset.csv` directly. Relabeling by the actual infected host immediately brings `kitsune-rs --mode paper` to **`ROC-AUC = 0.99995`** (`0.99908` bidirectional), matching UCI `Mirai_dataset.csv` (`0.99996`) and the NDSS'18 paper (`0.99919`).
+2. **Training window length (`55k` demo vs. NDSS'18 Table III's `52.0 min ≈ 85,380` packets)**:
+   - `mirai.pcap` spans `118.95 min`, matching Table III's `52.0 min` train + `66.9 min` execute split (`52.0 min` occurs at packet `#85,380`).
+   - A benign mDNS burst from `192.168.2.105` (`224.0.0.251:5353`) occurs at packets `#74,148–74,285` (~45 min) — after the `5k + 50k` demo grace period, producing RMSE spikes up to `4.40` and depressing `paper` `TPR@FPR=0` to `0.80642` (time-cut) / `0.91496` (attacker host). Extending training to the paper's `52.0 min` window (e.g. `10k + 75k` or `5k + 80k`) absorbs that normal burst and raises `TPR@FPR=0` to `0.88113` (time-cut) / **`0.99951`** (attacker host).
+3. **Unclamped `pcc` false-positive spikes in `compat` / `Kitsune-py`**:
+   - In `Kitsune-py` and `--mode compat`, the `max_rmse = 99,328.12` spike (and `173` packets with RMSE `> 5.0`) all occur on benign DNS queries (`192.168.2.115 -> 192.168.2.1:53`) due to unclamped near-zero-variance `pcc`. Under the coarse `#121,621` step label those DNS packets are mislabeled `1`, masking the defect; under true attacker-host labels they become extreme false positives that collapse `compat`'s `TPR@FPR=0.001` to `0.00000`. `--mode paper` clamps `pcc` and scores those exact DNS packets at `0.010–0.060`.

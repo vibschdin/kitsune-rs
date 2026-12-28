@@ -71,7 +71,7 @@ Measured on **12th Gen Intel Core i5-1240P** (Linux, Rust `1.100.1 --release`), 
 
 ![kitsune-rs vs. Kitsune-py Performance & Memory Benchmark](https://raw.githubusercontent.com/vibschdin/kitsune-rs/main/assets/benchmark_comparison.png)
 
-### Full Mirai Summary & NDSS'18 Detection Quality (709,136 Execution Packets, Attack Onset `#121,621`)
+### Full Mirai Summary & NDSS'18 Detection Quality (709,136 Execution Packets, Attack Onset `#121,621`)⁵
 
 | Engine / Mode                   |    Time (Py / CLI)    | Peak RSS (Py / CLI)  |   ROC-AUC   |     EER     |   TPR@FPR=0 / 0.001   |
 | :------------------------------ | :-------------------: | :------------------: | :---------: | :---------: | :-------------------: |
@@ -91,7 +91,7 @@ Measured on **12th Gen Intel Core i5-1240P** (Linux, Rust `1.100.1 --release`), 
 | **150,000 pkts** (`fm=5000, ad=50000`) |  **40.2k** / 38.8k pkt/s  | **52.0×** / 50.2×  | 314.9 → 105.1 / **62.9 MB**  | Exact 16/16 clusters; `AUC` `0.92198` vs `0.92198`; `r = 0.9999999996`             |
 | **764,137 pkts** (`fm=5000, ad=50000`) |  **30.4k** / 28.3k pkt/s  | **47.1×** / 43.8×  | 417.2 → 136.6 / **89.3 MB**  | Exact 16/16 clusters; `max_rmse` `99,328.12` exact match; `r = 0.99999999999999`³  |
 
-> Attack Max RMSE: `99,328.12` for both `Kitsune-py` and `compat`, `15.53` for `compat` + cap, and `7.24` for both `paper` and `paper` + cap (clamped near-zero-variance `pcc`).
+> Attack-Window Max RMSE: `99,328.12` for both `Kitsune-py` and `compat`, `15.53` for `compat` + cap, and `7.24` for both `paper` and `paper` + cap (clamped near-zero-variance `pcc`).
 
 </details>
 
@@ -99,6 +99,7 @@ Measured on **12th Gen Intel Core i5-1240P** (Linux, Rust `1.100.1 --release`), 
 - ² Numerical parity (`compat`): exact 16/16 cluster membership on the full 764k run, `mean_rmse` `15.43033` vs `15.43025`, median rel diff `7.27e-6`, Pearson `r = 0.99999999999999`. Across all 1,000,000 feature values in the 10k run, **96.25%** are bit-exact (`0.0`) and **99.9975%** match within `1e-9` (max non-PCC diff `2.91e-11`; only 25 degenerate near-zero-variance `pcc` entries diverge — guarded in `--mode paper`); isolated `KitNET` RMSE mean abs diff is `4.58e-17` (max `2.27e-13`).
 - ³ Zero packet decode mismatches across all 764,137 frames: running `kitsune-rs` on raw `mirai.pcap` vs. `tshark`-generated `mirai.pcap.tsv` produces `0.0` RMSE difference on every packet (`nonzero = 0`).
 - ⁴ Anti-DoS cap uses `--max-entries 100000 --cleanup-interval 50000 --evict-on-full`. Microbenchmarks (`cargo bench`): `NetStat` **1.33M – 1.51M ops/s** (`662–754 ns/op`), `KitNET` AD train **42.5k ops/s**, `KitNET` execute/score **118.5k ops/s**.
+- ⁵ **Why these Mirai metrics differ from NDSS'18 Fig. 9 (`AUC = 0.99919`, `EER = 0.00317`, `TPR@FPR=0.001 = 0.997`)**: The table uses the official UCI `Mirai_labels.csv` step cut (`0` before `#121,621`, `1` from `#121,621` onward), which marks all `76,225` (`11.86%`) non-attacker-source packets during the attack window (`63,257` benign background packets from unaffected LAN devices plus `12,968` scan responses) as malicious — capping `TPR@FPR=0.001` around `0.882` even on UCI's own pre-extracted `Mirai_dataset.csv` (`AUC = 0.94816`). When evaluated against the actual infected host (`src == 192.168.2.110`, `≥ #121,621`), `kitsune-rs --mode paper` reaches **`ROC-AUC = 0.99995`**, **`EER = 0.00030`**, and **`TPR@FPR=0.001 = 0.99972`** (matching the paper's 52 min training window, e.g. `10k+75k`). See [Mirai Benchmark vs. NDSS 2018 Paper](https://github.com/vibschdin/kitsune-rs/blob/main/docs/guide.md#8-mirai-benchmark-vs-ndss-2018-paper) for the full breakdown.
 
 ---
 
