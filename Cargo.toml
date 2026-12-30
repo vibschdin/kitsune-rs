@@ -1,6 +1,6 @@
 [package]
 name = "kitsune-rs"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.85"
 description = "High-performance Rust implementation of Kitsune: an online, unsupervised network intrusion detection system (NIDS) based on an ensemble of autoencoders (AfterImage + KitNET)."
