@@ -179,6 +179,7 @@ def test_kitsune_drop_in_and_batch_api(tmp_path: Path) -> None:
 
     assert isinstance(scores_all, np.ndarray)
     assert len(scores_loop) == 145
+    assert k2.n_executed == k2.clone_anom_detector().n_executed == 54
     np.testing.assert_allclose(scores_all, np.array(scores_loop), rtol=0, atol=1e-15)
 
     # Grace period scores are 0.0, attack burst scores spike sharply
@@ -820,12 +821,7 @@ def test_rust_and_python_cli_exact_parity(
     assert cli_main(["run", str(pcap_path), "--limit", "-1"]) == 2
     capsys.readouterr()
 
-    # 3. Direct zero-clone Kitsune.n_executed property
-    k_chk = Kitsune(pcap_path, fm_grace_period=10, ad_grace_period=20)
-    k_chk.process_all()
-    assert k_chk.n_executed == k_chk.clone_anom_detector().n_executed == 29
-
-    # 4. Byte-for-byte parity against native Rust `kitsune` binary when present
+    # 3. Byte-for-byte parity against native Rust `kitsune` binary when present
     repo_root = Path(__file__).resolve().parent.parent
     rust_bin = _find_rust_cli_binary(repo_root)
     if rust_bin is None:
