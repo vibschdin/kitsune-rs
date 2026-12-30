@@ -2448,3 +2448,389 @@ fn kitnet_hyperparameter_getters() {
         assert_eq!(restored.hidden_ratio(), 0.5);
     }
 }
+
+#[test]
+fn test_pcapng_decimal_tsresol_bit_exact_tsv_parity() {
+    let mac_a = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let mac_b = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    let ip_a = [192, 168, 1, 10];
+    let ip_b = [192, 168, 1, 20];
+    let frame = build_ipv4_tcp_frame(mac_a, mac_b, ip_a, ip_b, 51234, 80, 32);
+
+    let build_pcapng = |ts_resol: Option<u8>, ts_offset: Option<i64>, raw_timestamps: &[u64]| {
+        let mut out = Vec::new();
+        // SHB (28 bytes)
+        out.extend_from_slice(&0x0a0d_0d0au32.to_le_bytes());
+        out.extend_from_slice(&28u32.to_le_bytes());
+        out.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(-1i64).to_le_bytes());
+        out.extend_from_slice(&28u32.to_le_bytes());
+
+        // IDB with optional if_tsresol (9) and if_tsoffset (14)
+        let mut idb_opts = Vec::new();
+        if let Some(v) = ts_resol {
+            idb_opts.extend_from_slice(&9u16.to_le_bytes());
+            idb_opts.extend_from_slice(&1u16.to_le_bytes());
+            idb_opts.extend_from_slice(&[v, 0, 0, 0]);
+        }
+        if let Some(off) = ts_offset {
+            idb_opts.extend_from_slice(&14u16.to_le_bytes());
+            idb_opts.extend_from_slice(&8u16.to_le_bytes());
+            idb_opts.extend_from_slice(&off.to_le_bytes());
+        }
+        if !idb_opts.is_empty() {
+            idb_opts.extend_from_slice(&0u16.to_le_bytes());
+            idb_opts.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let idb_len = (20 + idb_opts.len()) as u32;
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&idb_len.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&65535u32.to_le_bytes());
+        out.extend_from_slice(&idb_opts);
+        out.extend_from_slice(&idb_len.to_le_bytes());
+
+        let padded_len = (frame.len() + 3) & !3;
+        let block_len = (32 + padded_len) as u32;
+        for &ts_raw in raw_timestamps {
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&block_len.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&((ts_raw >> 32) as u32).to_le_bytes());
+            out.extend_from_slice(&(ts_raw as u32).to_le_bytes());
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(&frame);
+            out.resize(out.len() + (padded_len - frame.len()), 0);
+            out.extend_from_slice(&block_len.to_le_bytes());
+        }
+        out
+    };
+
+    let build_tsv = |timestamps: &[&str]| {
+        let mut tsv = String::from(
+            "frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst\n",
+        );
+        for ts in timestamps {
+            tsv.push_str(&format!(
+                "{ts}\t{}\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t192.168.1.10\t192.168.1.20\t51234\t80\t\t\t\t\t\t\t\t\t\t\t\n",
+                frame.len()
+            ));
+        }
+        tsv
+    };
+
+    // Case 1: default microsecond (if_tsresol omitted = 10^-6) with timestamps known to
+    // drift by 1 ULP under naive `(ts_raw as f64) * 1e-6`
+    let us_raw = [
+        1_540_446_382_000_003_u64,
+        1_540_446_382_000_004,
+        1_540_446_382_000_008,
+        1_540_446_382_123_456,
+        1_540_446_382_999_999,
+    ];
+    let us_tsv_ts = [
+        "1540446382.000003000",
+        "1540446382.000004000",
+        "1540446382.000008000",
+        "1540446382.123456000",
+        "1540446382.999999000",
+    ];
+    let pcapng_us = build_pcapng(None, None, &us_raw);
+    let tsv_us = build_tsv(&us_tsv_ts);
+
+    // Case 2: nanosecond (if_tsresol = 9) where raw 64-bit ticks (~1.7e18) exceed 2^53
+    let ns_raw = [
+        1_700_000_000_026_855_092_u64,
+        1_700_000_000_295_310_485,
+        1_700_000_001_678_644_718,
+    ];
+    let ns_tsv_ts = [
+        "1700000000.026855092",
+        "1700000000.295310485",
+        "1700000001.678644718",
+    ];
+    let pcapng_ns = build_pcapng(Some(9), None, &ns_raw);
+    let tsv_ns = build_tsv(&ns_tsv_ts);
+
+    // Case 3: nanosecond with if_tsoffset = 1_700_000_000
+    let ns_off_raw = [26_855_092_u64, 295_310_485, 1_678_644_718];
+    let pcapng_ns_off = build_pcapng(Some(9), Some(1_700_000_000), &ns_off_raw);
+
+    for (label, pcapng_bytes, tsv_str) in [
+        ("us_default", &pcapng_us, &tsv_us),
+        ("ns_absolute", &pcapng_ns, &tsv_ns),
+        ("ns_with_offset", &pcapng_ns_off, &tsv_ns),
+    ] {
+        // 1. Packet-level timestamp bit-exact equality
+        let mut src_ng = PacketSource::from_bytes(pcapng_bytes).unwrap();
+        let mut src_tsv = PacketSource::from_bytes(tsv_str.as_bytes()).unwrap();
+        let mut r_ng = PacketRecord::default();
+        let mut r_tsv = PacketRecord::default();
+        let mut idx = 0usize;
+        while src_ng.next_packet_into(&mut r_ng).unwrap() {
+            assert!(src_tsv.next_packet_into(&mut r_tsv).unwrap());
+            assert_eq!(
+                r_ng.timestamp.to_bits(),
+                r_tsv.timestamp.to_bits(),
+                "{label} pkt #{idx}: pcapng={} ({:#x}) != tsv={} ({:#x})",
+                r_ng.timestamp,
+                r_ng.timestamp.to_bits(),
+                r_tsv.timestamp,
+                r_tsv.timestamp.to_bits(),
+            );
+            idx += 1;
+        }
+        assert!(!src_tsv.next_packet_into(&mut r_tsv).unwrap());
+
+        // 2. End-to-end FeatureExtractor bit-exact feature parity
+        let mut fe_ng =
+            FeatureExtractor::from_reader(pcapng_bytes.as_slice(), CaptureFormat::PcapNg, None)
+                .unwrap();
+        let mut fe_tsv =
+            FeatureExtractor::from_reader(tsv_str.as_bytes(), CaptureFormat::Tsv, None).unwrap();
+        while let Some(v_ng) = fe_ng.next_vector().unwrap() {
+            let v_tsv = fe_tsv.next_vector().unwrap().unwrap();
+            assert_eq!(v_ng.len(), v_tsv.len());
+            for (j, (&a, &b)) in v_ng.iter().zip(v_tsv.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{label} feature[{j}] mismatch: pcapng={a} != tsv={b}"
+                );
+            }
+        }
+        assert!(fe_tsv.next_vector().unwrap().is_none());
+    }
+}
+
+#[test]
+fn test_pcap_timestamp_bit_exact_tsv_and_pcapng_parity() {
+    let mac_a = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let mac_b = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    let ip_a = [192, 168, 1, 10];
+    let ip_b = [192, 168, 1, 20];
+    let frame = build_ipv4_tcp_frame(mac_a, mac_b, ip_a, ip_b, 51234, 80, 32);
+
+    let build_pcap = |is_le: bool, is_ns: bool, timestamps: &[(u32, u32)]| {
+        let mut out = Vec::new();
+        let write_u16 = |buf: &mut Vec<u8>, v: u16| {
+            if is_le {
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+        let write_u32 = |buf: &mut Vec<u8>, v: u32| {
+            if is_le {
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+
+        let magic = if is_ns {
+            0xa1b2_3c4du32
+        } else {
+            0xa1b2_c3d4u32
+        };
+        write_u32(&mut out, magic);
+        write_u16(&mut out, 2);
+        write_u16(&mut out, 4);
+        write_u32(&mut out, 0);
+        write_u32(&mut out, 0);
+        write_u32(&mut out, 65535);
+        write_u32(&mut out, 1); // LINKTYPE_ETHERNET
+
+        let len = frame.len() as u32;
+        for &(sec, sub) in timestamps {
+            write_u32(&mut out, sec);
+            write_u32(&mut out, sub);
+            write_u32(&mut out, len);
+            write_u32(&mut out, len);
+            out.extend_from_slice(&frame);
+        }
+        out
+    };
+
+    let build_pcapng = |ts_resol: Option<u8>, raw_timestamps: &[u64]| {
+        let mut out = Vec::new();
+        // SHB (28 bytes)
+        out.extend_from_slice(&0x0a0d_0d0au32.to_le_bytes());
+        out.extend_from_slice(&28u32.to_le_bytes());
+        out.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(-1i64).to_le_bytes());
+        out.extend_from_slice(&28u32.to_le_bytes());
+
+        // IDB with optional if_tsresol (9)
+        let mut idb_opts = Vec::new();
+        if let Some(v) = ts_resol {
+            idb_opts.extend_from_slice(&9u16.to_le_bytes());
+            idb_opts.extend_from_slice(&1u16.to_le_bytes());
+            idb_opts.extend_from_slice(&[v, 0, 0, 0]);
+            idb_opts.extend_from_slice(&0u16.to_le_bytes());
+            idb_opts.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let idb_len = (20 + idb_opts.len()) as u32;
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&idb_len.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&65535u32.to_le_bytes());
+        out.extend_from_slice(&idb_opts);
+        out.extend_from_slice(&idb_len.to_le_bytes());
+
+        let padded_len = (frame.len() + 3) & !3;
+        let block_len = (32 + padded_len) as u32;
+        for &ts_raw in raw_timestamps {
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&block_len.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&((ts_raw >> 32) as u32).to_le_bytes());
+            out.extend_from_slice(&(ts_raw as u32).to_le_bytes());
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(&frame);
+            out.resize(out.len() + (padded_len - frame.len()), 0);
+            out.extend_from_slice(&block_len.to_le_bytes());
+        }
+        out
+    };
+
+    let build_tsv = |timestamps: &[&str]| {
+        let mut tsv = String::from(
+            "frame.time_epoch\tframe.len\teth.src\teth.dst\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\tudp.srcport\tudp.dstport\ticmp.type\ticmp.code\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.hw_mac\tarp.dst.proto_ipv4\tipv6.src\tipv6.dst\n",
+        );
+        for ts in timestamps {
+            tsv.push_str(&format!(
+                "{ts}\t{}\t00:11:22:33:44:55\taa:bb:cc:dd:ee:ff\t192.168.1.10\t192.168.1.20\t51234\t80\t\t\t\t\t\t\t\t\t\t\t\n",
+                frame.len()
+            ));
+        }
+        tsv
+    };
+
+    // Case 1: microsecond PCAP (LE & BE) with timestamps known to drift by 1 ULP under naive
+    // `ts_sec + ts_sub * 1e-6`
+    let us_pairs = [
+        (1_540_446_382_u32, 3_u32),
+        (1_540_446_382, 4),
+        (1_540_446_382, 8),
+        (1_540_446_382, 123_456),
+        (1_540_446_382, 999_999),
+    ];
+    let us_raw: Vec<u64> = us_pairs
+        .iter()
+        .map(|&(s, u)| u64::from(s) * 1_000_000 + u64::from(u))
+        .collect();
+    let us_tsv_ts = [
+        "1540446382.000003000",
+        "1540446382.000004000",
+        "1540446382.000008000",
+        "1540446382.123456000",
+        "1540446382.999999000",
+    ];
+    let pcap_us_le = build_pcap(true, false, &us_pairs);
+    let pcap_us_be = build_pcap(false, false, &us_pairs);
+    let pcapng_us = build_pcapng(None, &us_raw);
+    let tsv_us = build_tsv(&us_tsv_ts);
+
+    // Case 2: nanosecond PCAP (LE & BE) with timestamps known to drift under naive
+    // `ts_sec + ts_sub * 1e-9`
+    let ns_pairs = [
+        (1_700_000_000_u32, 26_855_092_u32),
+        (1_700_000_000, 295_310_485),
+        (1_700_000_001, 678_644_718),
+    ];
+    let ns_raw: Vec<u64> = ns_pairs
+        .iter()
+        .map(|&(s, n)| u64::from(s) * 1_000_000_000 + u64::from(n))
+        .collect();
+    let ns_tsv_ts = [
+        "1700000000.026855092",
+        "1700000000.295310485",
+        "1700000001.678644718",
+    ];
+    let pcap_ns_le = build_pcap(true, true, &ns_pairs);
+    let pcap_ns_be = build_pcap(false, true, &ns_pairs);
+    let pcapng_ns = build_pcapng(Some(9), &ns_raw);
+    let tsv_ns = build_tsv(&ns_tsv_ts);
+
+    for (label, pcap_bytes, pcapng_bytes, tsv_str) in [
+        ("us_le", &pcap_us_le, &pcapng_us, &tsv_us),
+        ("us_be", &pcap_us_be, &pcapng_us, &tsv_us),
+        ("ns_le", &pcap_ns_le, &pcapng_ns, &tsv_ns),
+        ("ns_be", &pcap_ns_be, &pcapng_ns, &tsv_ns),
+    ] {
+        // 1. Packet-level timestamp bit-exact equality across PCAP, PCAPNG, and TSV
+        let mut src_pcap = PacketSource::from_bytes(pcap_bytes).unwrap();
+        let mut src_ng = PacketSource::from_bytes(pcapng_bytes).unwrap();
+        let mut src_tsv = PacketSource::from_bytes(tsv_str.as_bytes()).unwrap();
+        assert_eq!(src_pcap.format(), CaptureFormat::Pcap);
+        let mut r_pcap = PacketRecord::default();
+        let mut r_ng = PacketRecord::default();
+        let mut r_tsv = PacketRecord::default();
+        let mut idx = 0usize;
+        while src_pcap.next_packet_into(&mut r_pcap).unwrap() {
+            assert!(src_ng.next_packet_into(&mut r_ng).unwrap());
+            assert!(src_tsv.next_packet_into(&mut r_tsv).unwrap());
+            assert_eq!(
+                r_pcap.timestamp.to_bits(),
+                r_tsv.timestamp.to_bits(),
+                "{label} pkt #{idx}: pcap={} ({:#x}) != tsv={} ({:#x})",
+                r_pcap.timestamp,
+                r_pcap.timestamp.to_bits(),
+                r_tsv.timestamp,
+                r_tsv.timestamp.to_bits(),
+            );
+            assert_eq!(
+                r_pcap.timestamp.to_bits(),
+                r_ng.timestamp.to_bits(),
+                "{label} pkt #{idx}: pcap={} ({:#x}) != pcapng={} ({:#x})",
+                r_pcap.timestamp,
+                r_pcap.timestamp.to_bits(),
+                r_ng.timestamp,
+                r_ng.timestamp.to_bits(),
+            );
+            idx += 1;
+        }
+        assert!(!src_ng.next_packet_into(&mut r_ng).unwrap());
+        assert!(!src_tsv.next_packet_into(&mut r_tsv).unwrap());
+
+        // 2. End-to-end FeatureExtractor bit-exact feature parity across PCAP, PCAPNG, and TSV
+        let mut fe_pcap =
+            FeatureExtractor::from_reader(pcap_bytes.as_slice(), CaptureFormat::Pcap, None)
+                .unwrap();
+        let mut fe_ng =
+            FeatureExtractor::from_reader(pcapng_bytes.as_slice(), CaptureFormat::PcapNg, None)
+                .unwrap();
+        let mut fe_tsv =
+            FeatureExtractor::from_reader(tsv_str.as_bytes(), CaptureFormat::Tsv, None).unwrap();
+        while let Some(v_pcap) = fe_pcap.next_vector().unwrap() {
+            let v_ng = fe_ng.next_vector().unwrap().unwrap();
+            let v_tsv = fe_tsv.next_vector().unwrap().unwrap();
+            assert_eq!(v_pcap.len(), v_tsv.len());
+            assert_eq!(v_pcap.len(), v_ng.len());
+            for (j, ((&a, &b), &c)) in v_pcap.iter().zip(v_tsv.iter()).zip(v_ng.iter()).enumerate()
+            {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{label} feature[{j}] mismatch: pcap={a} != tsv={b}"
+                );
+                assert_eq!(
+                    a.to_bits(),
+                    c.to_bits(),
+                    "{label} feature[{j}] mismatch: pcap={a} != pcapng={c}"
+                );
+            }
+        }
+        assert!(fe_ng.next_vector().unwrap().is_none());
+        assert!(fe_tsv.next_vector().unwrap().is_none());
+    }
+}
