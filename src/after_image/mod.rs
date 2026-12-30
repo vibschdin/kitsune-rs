@@ -1111,31 +1111,31 @@ impl IncStatDB {
                 [cov_val, pcc]
             }
             AfterImageMode::Paper => {
-                // Paper Table I: Cov = SR_ij / (w_i + w_j)
-                let pair = self.cov(cov_idx).stats;
-                let w_sum = self.stat(pair[0]).w + self.stat(pair[1]).w;
-                let cf3 = self.cov(cov_idx).cf3;
-                let cov_val = if w_sum > 0.0 {
-                    let c = cf3 / w_sum;
-                    if c.is_finite() {
-                        c
+                if ss > 1e-15 {
+                    // Paper Table I: Cov = SR_ij / (w_i + w_j)
+                    let pair = self.cov(cov_idx).stats;
+                    let w_sum = self.stat(pair[0]).w + self.stat(pair[1]).w;
+                    let cf3 = self.cov(cov_idx).cf3;
+                    let cov_val = if w_sum > 0.0 {
+                        let c = cf3 / w_sum;
+                        if c.is_finite() {
+                            c
+                        } else {
+                            0.0
+                        }
                     } else {
                         0.0
-                    }
-                } else {
-                    0.0
-                };
-                let pcc = if ss > 1e-15 {
+                    };
                     let raw = cov_val / ss;
-                    if raw.is_nan() {
+                    let pcc = if raw.is_nan() {
                         0.0
                     } else {
                         raw.clamp(-1.0, 1.0)
-                    }
+                    };
+                    [cov_val, pcc]
                 } else {
-                    0.0
-                };
-                [cov_val, pcc]
+                    [0.0, 0.0]
+                }
             }
         }
     }
@@ -1468,5 +1468,57 @@ mod tests {
         db.cov_mut(cov_idx).cf3 = f64::MAX;
         db.cov_mut(cov_idx).w3 = 1e-10;
         assert_eq!(db.cov(cov_idx).cov(), 0.0);
+    }
+
+    #[test]
+    fn paper_mode_zeroes_cov_and_pcc_when_ss_at_or_below_threshold() {
+        let mut db = IncStatDB::new(16, None).unwrap();
+        db.set_mode(AfterImageMode::Paper);
+        let idx0 = db
+            .register_with_protected("a", 1.0, 0.0, false, None)
+            .unwrap();
+        let idx1 = db
+            .register_with_protected("b", 1.0, 0.0, false, Some(idx0))
+            .unwrap();
+        let cov_idx = db.get_or_create_cov_for_indices(idx0, idx1, 0.0);
+        db.stat_mut(idx0).w = 2.0;
+        db.stat_mut(idx1).w = 2.0;
+        db.cov_mut(cov_idx).cf3 = 2.0;
+
+        // Zero variance on either side -> both cov_val and pcc are 0.0
+        assert_eq!(db.cov_stats1_from_vars(cov_idx, 0.0, 100.0), [0.0, 0.0]);
+        assert_eq!(db.cov_stats1_from_vars(cov_idx, 100.0, 0.0), [0.0, 0.0]);
+
+        // Near-zero std product (ss <= 1e-15) -> both cov_val and pcc are 0.0
+        assert_eq!(db.cov_stats1_from_vars(cov_idx, 1e-20, 1e-20), [0.0, 0.0]);
+        assert_eq!(db.cov_stats1_from_vars(cov_idx, 1e-15, 1e-15), [0.0, 0.0]);
+
+        // Above threshold -> retains Paper cov = cf3 / (w0 + w1) and clamped pcc
+        let [cov_val, pcc] = db.cov_stats1_from_vars(cov_idx, 1.0, 1.0);
+        assert_eq!(cov_val, 0.5);
+        assert_eq!(pcc, 0.5);
+
+        // End-to-end constant streams in Paper mode emit [0.0, 0.0] despite initial w=1e-20 noise
+        let mut const_db = IncStatDB::new(16, None).unwrap();
+        const_db.set_mode(AfterImageMode::Paper);
+        for i in 0..10 {
+            let t = i as f64 * 0.1;
+            let s_ab = const_db
+                .update_get_1d2d_stats("a", "b", t, 60.0, 1.0)
+                .unwrap();
+            let s_ba = const_db
+                .update_get_1d2d_stats("b", "a", t + 0.05, 60.0, 1.0)
+                .unwrap();
+            assert_eq!([s_ab[5], s_ab[6]], [0.0, 0.0]);
+            assert_eq!([s_ba[5], s_ba[6]], [0.0, 0.0]);
+        }
+        assert_eq!(const_db.get_2d_stats("a", "b", 1.0), [0.0, 0.0]);
+
+        // Compat mode keeps legacy cov = cf3 / w3 when ss == 0.0 for Kitsune-py parity
+        db.set_mode(AfterImageMode::Compat);
+        db.cov_mut(cov_idx).w3 = 4.0;
+        let [compat_cov, compat_pcc] = db.cov_stats1_from_vars(cov_idx, 0.0, 100.0);
+        assert_eq!(compat_cov, 0.5);
+        assert_eq!(compat_pcc, 0.0);
     }
 }
